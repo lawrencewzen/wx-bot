@@ -1,6 +1,6 @@
 # wx-bot 安装：Grok Bot
 
-> 先读仓库根目录的 [AGENTS.md](../../AGENTS.md)：其中的「通用规则」同样适用，本文不再重复。
+> 先读仓库根目录的 [AGENTS.md](../../AGENTS.md)，其中的「通用规则」同样适用。
 
 ### ⚠️ 必须遵守：把 Webhook 字段链接直接发在聊天里
 
@@ -28,6 +28,7 @@
 
 2. **创建 routine**：触发方式选 **webhook**，名称如「微信消息」。指令里写明：
    - 收到的 JSON 中 `text` 是文字，`voice_text` 是语音转写，`media[].path` 是本机文件绝对路径，`from_wxid` 是发送者，`binding` 是绑定名。
+   - 准备回复前运行 `~/.local/bin/wx-bot typing --binding <binding> --to <from_wxid> on`。`send` 结束后运行 `~/.local/bin/wx-bot typing --binding <binding> --to <from_wxid> off`。
    - 回复用 `~/.local/bin/wx-bot send --binding <binding> --to <from_wxid> --text - <<'EOF'`，下一行起是回复内容，最后一行 `EOF`；图片、文件、视频用 `--image` / `--file` / `--video`。
    - 微信只显示纯文本，回复里不要用 Markdown。
    - `wx-bot send` 报 `-14` 或 `no context_token` 时，在 Grok Bot 聊天里告诉用户需要重新扫码登录。

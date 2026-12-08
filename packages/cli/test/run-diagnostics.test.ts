@@ -230,7 +230,7 @@ test(
       `retry after socket drop (gets=${gets} log=${logText()})`,
     );
     expect(proc.exitCode).toBeNull();
-    expect(logText()).toMatch(/getupdates error \(failures \d+\): The socket connection was closed unexpectedly/);
+    expect(logText()).toMatch(/getupdates error \(failures \d+\): (ECONNRESET: )?The socket connection was closed unexpectedly/);
     expect(logText()).not.toContain("shutting down");
     expect(logText()).not.toContain("poller stop");
 

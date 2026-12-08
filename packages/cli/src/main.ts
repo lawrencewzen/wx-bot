@@ -7,6 +7,7 @@ import { cmdLogin } from "./cmd/login.ts";
 import { cmdRun } from "./cmd/run.ts";
 import { cmdSend } from "./cmd/send.ts";
 import { cmdStatus } from "./cmd/status.ts";
+import { cmdTyping } from "./cmd/typing.ts";
 import { cmdUninstall } from "./cmd/uninstall.ts";
 import { cmdUpdate } from "./cmd/update.ts";
 import { FlagError, parseFlags, usageLines } from "./flags.ts";
@@ -30,6 +31,7 @@ Commands:
   login <binding>   Scan QR to log in a binding
   run               Poll iLink, queue messages, deliver to webhooks
   send              Send a message (see wx-bot send -h)
+  typing            Set the typing indicator (see wx-bot typing -h)
   inbox             Claim / ack pull events, or requeue dead ones (see wx-bot inbox)
   chatlog           Query recorded chats (see wx-bot chatlog)
   status            Show per-binding login / poll / delivery / inbox state
@@ -73,6 +75,8 @@ async function main(argv: string[]): Promise<number> {
       return cmdRun(path, rest);
     case "send":
       return cmdSend(path, rest);
+    case "typing":
+      return cmdTyping(path, rest);
     case "status":
       return cmdStatus(path, rest);
     case "inbox":
