@@ -43,6 +43,7 @@ const UPLOAD_TIMEOUT_MS = 5 * 60_000;
 const DOWNLOAD_ATTEMPT_TIMEOUT_MS = 90_000;
 const DOWNLOAD_MAX_ATTEMPTS = 3;
 const DOWNLOAD_RETRY_DELAYS_MS = [1_000, 3_000];
+const TYPING_TICKET_TTL_MS = 20 * 60 * 60_000;
 
 /** Talks to the iLink bot API for one logged-in binding. */
 export class IlinkClient {
@@ -54,6 +55,7 @@ export class IlinkClient {
   private readonly cdnBase: string;
   private readonly timeoutMs: number;
   private readonly downloadRetryDelaysMs: number[];
+  private readonly typingTickets = new Map<string, { ticket: string; expiresAt: number }>();
   /** Latest context_token per wxid; required to reply. */
   readonly contextTokens = new Map<string, string>();
 
@@ -74,6 +76,40 @@ export class IlinkClient {
 
   tokens(): Record<string, string> {
     return Object.fromEntries(this.contextTokens);
+  }
+
+  async getTypingTicket(wxid: string): Promise<string> {
+    const cached = this.typingTickets.get(wxid);
+    if (cached && cached.expiresAt > Date.now()) return cached.ticket;
+
+    const path = "/ilink/bot/getconfig";
+    const resp = await this.post<{ ret?: number; typing_ticket?: string }>(path, {
+      ilink_user_id: wxid,
+      context_token: this.contextTokens.get(wxid),
+    });
+    const ret = Number(resp.ret ?? 0);
+    if (ret !== 0) throw new WxBotError("upstream", `${path}: ret=${ret}`);
+    const ticket = resp.typing_ticket;
+    if (typeof ticket !== "string" || !ticket.trim()) {
+      throw new WxBotError("upstream", `${path}: response missing typing_ticket`);
+    }
+    this.typingTickets.set(wxid, { ticket, expiresAt: Date.now() + TYPING_TICKET_TTL_MS });
+    return ticket;
+  }
+
+  async sendTyping(wxid: string, on: boolean): Promise<void> {
+    const ticket = await this.getTypingTicket(wxid);
+    const path = "/ilink/bot/sendtyping";
+    const resp = await this.post<{ ret?: number }>(path, {
+      ilink_user_id: wxid,
+      typing_ticket: ticket,
+      status: on ? 1 : 2,
+    });
+    const ret = Number(resp.ret ?? 0);
+    if (ret !== 0) {
+      if (this.typingTickets.get(wxid)?.ticket === ticket) this.typingTickets.delete(wxid);
+      throw new WxBotError("upstream", `${path}: ret=${ret}`);
+    }
   }
 
   /**

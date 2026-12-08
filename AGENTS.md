@@ -19,12 +19,14 @@
 所有 Agent 都要遵守：
 
 - 回复微信只发**纯文本**，不要用 Markdown，链接直接写网址。
-- 发文字一律用 `--text -` 加带引号的 heredoc，回复里的引号、`$` 都不用转义：
+- 准备微信回复前运行 `typing on`，`send` 结束后运行 `typing off`。下面的 `binding` 和 `from_wxid` 取自收到的事件。发文字一律用 `--text -` 加带引号的 heredoc，回复里的引号和 `$` 都可以直接写。
 
   ```bash
-  ~/.local/bin/wx-bot send --binding <binding> --to <from_wxid> --text - <<'EOF'
+  ~/.local/bin/wx-bot typing --binding "$binding" --to "$from_wxid" on
+  ~/.local/bin/wx-bot send --binding "$binding" --to "$from_wxid" --text - <<'EOF'
   <回复>
   EOF
+  ~/.local/bin/wx-bot typing --binding "$binding" --to "$from_wxid" off
   ```
 - 同一条消息可能收到不止一次，按 `event_id` 去重。
 - **事件的 `kind` 为 `alert` 时，它不是微信消息，而是 wx-bot 的异常通知**（连不上微信、登录过期、已恢复）：把 `alert.message` 和 `alert.hint` 用中文告诉用户，发在**你自己的聊天里**，不要用 `wx-bot send` 回微信（这时微信通常不可用）。然后照常确认（pull 模式 ack，webhook 正常结束）。
