@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { defaultConfigPath } from "./config.ts";
 import { cmdChatlog } from "./cmd/chatlog.ts";
+import { cmdDoctor } from "./cmd/doctor.ts";
 import { cmdHealth } from "./cmd/health.ts";
 import { cmdInbox } from "./cmd/inbox.ts";
 import { cmdLogin } from "./cmd/login.ts";
@@ -33,6 +34,7 @@ Commands:
   inbox             Claim / ack pull events, or requeue dead ones (see wx-bot inbox)
   chatlog           Query recorded chats (see wx-bot chatlog)
   status            Show per-binding login / poll / delivery / inbox state
+  doctor            Inspect startup files without running or changing services
   health            Exit 1 with a hint if a binding cannot receive messages
   update            Upgrade to the latest release (see wx-bot update -h)
   uninstall         Remove wx-bot (prints the plan; --yes to do it)
@@ -73,6 +75,8 @@ async function main(argv: string[]): Promise<number> {
       return cmdRun(path, rest);
     case "send":
       return cmdSend(path, rest);
+    case "doctor":
+      return cmdDoctor(path, rest);
     case "status":
       return cmdStatus(path, rest);
     case "inbox":
