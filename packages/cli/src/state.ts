@@ -1,5 +1,6 @@
 // Per-binding state under state_dir/<binding>/, file-compatible with the Go version.
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { PollerStore, Session } from "@wx-bot/core";
 import { mkdir0700, writeAtomic } from "./fsutil.ts";
@@ -16,6 +17,7 @@ export class NoSessionError extends Error {
 
 export class Store implements PollerStore {
   readonly root: string;
+  #lastTokenDigest?: string;
 
   constructor(stateDir: string, binding: string) {
     mkdir0700(stateDir);
@@ -46,6 +48,7 @@ export class Store implements PollerStore {
   }
 
   saveSession(s: Session): void {
+    this.#lastTokenDigest = undefined;
     const out: SavedSession = {
       bot_token: s.bot_token,
       base_url: s.base_url,
@@ -66,7 +69,26 @@ export class Store implements PollerStore {
   }
 
   async saveTokens(t: Record<string, string>): Promise<void> {
-    writeAtomic(this.p("context_tokens.json"), JSON.stringify(t, null, 2) + "\n");
+    const path = this.p("context_tokens.json");
+    const data = Buffer.from(JSON.stringify(t, null, 2) + "\n");
+    const digest = createHash("sha256").update(data).digest("hex");
+    // Only skip a confirmed write when the private file still holds those exact bytes.
+    if (this.#lastTokenDigest === digest) {
+      try {
+        const file = lstatSync(path);
+        if (
+          file.isFile() && file.nlink === 1 && file.uid === process.geteuid?.() &&
+          (file.mode & 0o7777) === 0o600 &&
+          (lstatSync(this.root).mode & 0o7777) === 0o700 && file.size === data.length &&
+          readFileSync(path).equals(data)
+        ) return;
+      } catch {
+        // Missing or unreadable: fall back to the usual atomic write.
+      }
+    }
+    this.#lastTokenDigest = undefined;
+    writeAtomic(path, data);
+    this.#lastTokenDigest = digest;
   }
 
   async loadCursor(): Promise<string> {
