@@ -71,6 +71,32 @@ async function runMain(configPath: string): Promise<number> {
   bindRunStopSignals(ctl);
 
   const live = new Map<string, LiveBinding>();
+  // Acquire the listener before workers can overwrite a running poller's
+  // health file, claim webhooks or prune shared state.
+  const send = async (req: SendRequest) => {
+    const lb = live.get(req.binding) ?? openLive(cfg, req.binding);
+    await sendMessage(lb.client, lb.allow, req);
+    recordOutbound(cfg, req, "agent");
+  };
+  const [host, port] = splitListen(cfg.local_api.listen);
+  const handler = createApiHandler({
+    token: cfg.local_api.token,
+    send,
+    status: () => statusAll(cfg, box),
+    inbox: box,
+    pullBindings: cfg.bindings.filter((b) => b.delivery === "pull").map((b) => b.name),
+    readLocalFile: async (p) => readMedia(p),
+  });
+  let server: ReturnType<typeof Bun.serve>;
+  try {
+    server = Bun.serve({ hostname: host, port, fetch: handler, idleTimeout: 0 });
+  } catch (err) {
+    log("error", "local api", { err: (err as Error).message });
+    box.close();
+    return 1;
+  }
+  log("info", "local api listening", { component: "localapi", addr: `${host}:${server.port}` });
+
   const tasks: Promise<unknown>[] = [];
 
   for (const b of cfg.bindings) {
@@ -162,32 +188,6 @@ async function runMain(configPath: string): Promise<number> {
   }
 
   tasks.push(pruneLoop(box, cfg, ctl.signal));
-
-  const send = async (req: SendRequest) => {
-    const lb = live.get(req.binding) ?? openLive(cfg, req.binding);
-    await sendMessage(lb.client, lb.allow, req);
-    recordOutbound(cfg, req, "agent");
-  };
-  const [host, port] = splitListen(cfg.local_api.listen);
-  const handler = createApiHandler({
-    token: cfg.local_api.token,
-    send,
-    status: () => statusAll(cfg, box),
-    inbox: box,
-    pullBindings: cfg.bindings.filter((b) => b.delivery === "pull").map((b) => b.name),
-    readLocalFile: async (p) => readMedia(p),
-  });
-  let server: ReturnType<typeof Bun.serve>;
-  try {
-    server = Bun.serve({ hostname: host, port, fetch: handler, idleTimeout: 0 });
-  } catch (err) {
-    log("error", "local api", { err: (err as Error).message });
-    ctl.abort();
-    await Promise.allSettled(tasks);
-    box.close();
-    return 1;
-  }
-  log("info", "local api listening", { component: "localapi", addr: `${host}:${server.port}` });
   log("info", "wx-bot running", { bindings: live.size });
 
   const stopAll = async () => {

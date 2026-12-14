@@ -111,7 +111,7 @@ setTimeout(() => {
   expect(stderr).toContain("still-alive");
 });
 
-function writeRunEnv(baseUrl: string) {
+function writeRunEnv(baseUrl: string, listen = "127.0.0.1:0") {
   const dir = mkdtempSync(join(tmpdir(), "wxrun-"));
   const state = join(dir, "state");
   const media = join(dir, "media");
@@ -124,7 +124,7 @@ function writeRunEnv(baseUrl: string) {
     JSON.stringify({
       state_dir: state,
       media_dir: media,
-      local_api: { listen: "127.0.0.1:0", token: "t" },
+      local_api: { listen, token: "t" },
       bindings: [{ name: "muse", delivery: "pull" }],
     }),
   );
@@ -140,6 +140,28 @@ function writeRunEnv(baseUrl: string) {
   );
   return { dir, config, logPath: join(dir, "run.log") };
 }
+
+test("a failed local API bind leaves the running poller's health alone", async () => {
+  const occupied = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("busy", { status: 503 }) });
+  try {
+    const addr = `127.0.0.1:${occupied.port}`;
+    const env = writeRunEnv(`http://${addr}`, addr);
+    const healthPath = join(env.dir, "state", "muse", "health.json");
+    const now = new Date().toISOString();
+    const incumbent = JSON.stringify({ pid: process.pid, started_at: now, updated_at: now, last_ok_at: now, failures: 0, proxy: "" });
+    writeFileSync(healthPath, incumbent);
+
+    const proc = Bun.spawn([process.execPath, MAIN, "--config", env.config, "run"], { stdout: "ignore", stderr: "pipe" });
+    childProcs.push(proc);
+    const stderr = await new Response(proc.stderr).text();
+    expect(await proc.exited).toBe(1);
+    expect(stderr).toContain('msg="local api"');
+    expect(readFileSync(healthPath, "utf8")).toBe(incumbent);
+    expect(stderr).not.toContain("poller start");
+  } finally {
+    await occupied.stop(true);
+  }
+});
 
 test("run warns that allow_wxids / forward_unallowed are ignored", async () => {
   const dir = mkdtempSync(join(tmpdir(), "wxdep-"));
