@@ -169,11 +169,16 @@ export class Inbox {
 
   /** Pending (including leased) and dead totals for one binding. */
   stats(binding: string): InboxCounts {
-    const [row] = this.sql.all<{ pending: number | null; dead: number | null }>(
-      `SELECT SUM(state = 'pending') AS pending, SUM(state = 'dead') AS dead FROM events WHERE binding = ?`,
+    // Two ranges in events_ready, in one snapshot, skip completed history.
+    const [row] = this.sql.all<InboxCounts>(
+      `SELECT (SELECT COUNT(*) FROM events WHERE state = ? AND binding = ?) AS pending,
+              (SELECT COUNT(*) FROM events WHERE state = ? AND binding = ?) AS dead`,
+      STATE_PENDING,
+      binding,
+      STATE_DEAD,
       binding,
     );
-    return { pending: row?.pending ?? 0, dead: row?.dead ?? 0 };
+    return row ?? { pending: 0, dead: 0 };
   }
 
   /** Mark events done; when bindings is non-empty only those bindings' events. Returns how many changed. */
