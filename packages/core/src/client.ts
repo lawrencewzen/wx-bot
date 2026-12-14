@@ -28,6 +28,8 @@ export interface ClientOptions {
   timeoutMs?: number;
   /** Backoff between CDN download retries (default 1s, then 3s). */
   downloadRetryDelaysMs?: number[];
+  /** Synchronously recheck the sending session before each outbound message or upload request. */
+  canSend?: () => boolean;
 }
 
 export interface MediaToSend {
@@ -54,6 +56,7 @@ export class IlinkClient {
   private readonly cdnBase: string;
   private readonly timeoutMs: number;
   private readonly downloadRetryDelaysMs: number[];
+  private readonly canSend?: () => boolean;
   /** Latest context_token per wxid; required to reply. */
   readonly contextTokens = new Map<string, string>();
 
@@ -66,6 +69,7 @@ export class IlinkClient {
     this.cdnBase = (opts.cdnBase ?? DEFAULT_CDN_BASE).replace(/\/+$/, "");
     this.timeoutMs = opts.timeoutMs ?? 15_000;
     this.downloadRetryDelaysMs = opts.downloadRetryDelaysMs ?? DOWNLOAD_RETRY_DELAYS_MS;
+    this.canSend = opts.canSend;
   }
 
   loadTokens(tokens: Record<string, string>): void {
@@ -241,10 +245,17 @@ export class IlinkClient {
     return { downloadParam, aesKeyHex, cipherSize };
   }
 
+  private checkSendSession(): void {
+    if (this.canSend && this.canSend() !== true) {
+      throw new WxBotError("expired", "saved login changed, expired or unavailable; check the login and restart the service");
+    }
+  }
+
   /** POST ciphertext to the CDN; returns the x-encrypted-param download param. */
   private async uploadBytes(url: string, data: Uint8Array): Promise<string> {
     let lastErr: Error = new Error("cdn upload failed");
     for (let attempt = 1; attempt <= 3; attempt++) {
+      this.checkSendSession(); // Outside the transport retry handler.
       let resp: Response;
       try {
         resp = await this.fetch(url, {
@@ -277,6 +288,7 @@ export class IlinkClient {
   }
 
   private async post<T = Record<string, unknown>>(path: string, body: unknown): Promise<T> {
+    this.checkSendSession();
     let resp: Response;
     try {
       resp = await this.fetch(this.baseUrl + path, {
