@@ -20,7 +20,7 @@ import { HealthWriter, healthPath } from "../health.ts";
 import { fileMediaSink, openLive, type LiveBinding } from "../live.ts";
 import { log, logger } from "../log.ts";
 import { bindRunStopSignals, errorLogAttrs, installRunProcessDiagnostics } from "../run-diagnostics.ts";
-import { openInbox } from "../sqlite.ts";
+import { acquireRunLock, openInbox } from "../sqlite.ts";
 import { Store } from "../state.ts";
 import { readMedia } from "./send.ts";
 import { statusAll } from "./status.ts";
@@ -58,10 +58,24 @@ export async function cmdRun(configPath: string, args: string[]): Promise<number
 async function runMain(configPath: string): Promise<number> {
   const cfg = await loadConfig(configPath).catch((e: Error) => e);
   if (cfg instanceof Error) return console.error(`wx-bot: ${cfg.message}`), 1;
+  let owner;
+  try {
+    mkdir0700(cfg.state_dir);
+    owner = acquireRunLock(cfg.state_dir);
+  } catch (err) {
+    return console.error(`wx-bot: ${(err as Error).message}`), 1;
+  }
+  try {
+    return await runOwned(cfg);
+  } finally {
+    owner.close();
+  }
+}
+
+async function runOwned(cfg: Config): Promise<number> {
   let box: Inbox & { close(): void };
   try {
     mkdir0700(cfg.media_dir);
-    mkdir0700(cfg.state_dir);
     box = openInbox(inboxPath(cfg));
   } catch (err) {
     return console.error(`wx-bot: ${(err as Error).message}`), 1;
