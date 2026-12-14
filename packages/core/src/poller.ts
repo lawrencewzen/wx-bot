@@ -20,7 +20,7 @@ export interface PollerOptions {
   /** wxids allowed to talk to the bot (the scanned login user). */
   allow: Set<string>;
   log?: (level: "info" | "warn" | "error", msg: string) => void;
-  /** Called after every getupdates round: ok, or the error that made it fail. */
+  /** Reports poll failures, including each failed checkpoint, or a completed round. */
   onHealth?: (h: PollHealth) => void;
   /** Called after a new event is queued (duplicates skipped). Errors are logged, not thrown. */
   onQueued?: (ev: WxEvent) => void | Promise<void>;
@@ -31,6 +31,9 @@ export interface PollerOptions {
 }
 
 export type PollHealth = { ok: true } | { ok: false; error: string };
+
+/** A local checkpoint failure is not evidence that iLink is unreachable. */
+export const CURSOR_SAVE_ERROR = "save cursor failed; check state storage";
 
 export type PollerExit = "stopped" | "expired" | "deadline";
 
@@ -94,7 +97,8 @@ export class Poller {
 
     const pause = async () => {
       failures++;
-      await sleep(failures >= o.maxFailures ? o.backoffDelayMs : o.retryDelayMs, signal);
+      const delay = failures >= o.maxFailures ? o.backoffDelayMs : o.retryDelayMs;
+      await sleep(deadlineMs === undefined ? delay : Math.min(delay, Math.max(0, deadlineMs - Date.now())), signal);
     };
 
     for (;;) {
@@ -142,15 +146,25 @@ export class Poller {
         await sleep(o.retryDelayMs, signal);
         continue;
       }
-      this.health({ ok: true });
       if (resp.get_updates_buf) {
-        try {
-          await o.store.saveCursor(resp.get_updates_buf);
-        } catch (err) {
-          this.log("error", `save cursor: ${(err as Error).message}`);
+        // The batch is durable. Retry only its checkpoint, not media downloads
+        // or queue callbacks, and never poll ahead of a failed write.
+        for (;;) {
+          if (signal?.aborted) return "stopped";
+          try {
+            await o.store.saveCursor(resp.get_updates_buf);
+            break;
+          } catch (err) {
+            this.log("error", `save cursor: ${(err as Error).message}`);
+            this.health({ ok: false, error: CURSOR_SAVE_ERROR });
+            await pause();
+            if (deadlineMs !== undefined && Date.now() >= deadlineMs) return "deadline";
+          }
         }
+        failures = 0;
         cursor = resp.get_updates_buf;
       }
+      this.health({ ok: true });
     }
   }
 

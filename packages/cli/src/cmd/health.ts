@@ -1,3 +1,4 @@
+import { CURSOR_SAVE_ERROR } from "@wx-bot/core";
 import { loadConfig } from "../config.ts";
 import { parseDuration } from "../duration.ts";
 import { FlagError, parseFlags } from "../flags.ts";
@@ -49,7 +50,9 @@ export function judge(st: BindingStatus, graceMs: number, shellProxy: string, li
     case "failing": {
       if (p.for_ms! < graceMs) return { ok: true, line: `${n}: retrying for ${ago(p.for_ms!)}: ${p.error ?? ""}` };
       let hint = "check the network, then restart the service";
-      if (shellProxy && shellProxy !== p.proxy) {
+      if (p.error === CURSOR_SAVE_ERROR) {
+        hint = "check disk space and state directory permissions; retrying automatically";
+      } else if (shellProxy && shellProxy !== p.proxy) {
         hint = p.proxy
           ? `the service uses proxy ${p.proxy} but this shell uses ${shellProxy}; update the proxy lines in ~/.config/wx-bot/env and restart the service`
           : `the service has no proxy but this shell uses ${shellProxy}; add the proxy variables to ~/.config/wx-bot/env and restart the service`;

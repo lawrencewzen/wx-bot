@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { buildAlertEvent, PollAlerts } from "../src/alerts.ts";
 import { Inbox } from "../src/inbox.ts";
+import { CURSOR_SAVE_ERROR } from "../src/poller.ts";
 import { memorySql } from "./helpers.ts";
 
 test("PollAlerts: one alert per incident after the grace period, then recovered", () => {
@@ -43,4 +44,13 @@ test("Inbox.waiting counts old, unleased messages only", () => {
   expect(box.waiting("muse", 10 * 60_000)).toBe(0);
   now = 16 * 60_000;
   expect(box.waiting("muse", 10 * 60_000)).toBe(1); // muse:2 is now old too
+});
+
+test("a local cursor write failure is not an iLink outage", () => {
+  let now = 1_000_000;
+  const a = new PollAlerts(120_000, () => now);
+  expect(a.update({ ok: false, error: CURSOR_SAVE_ERROR })).toBeNull();
+  now += 121_000;
+  expect(a.update({ ok: false, error: CURSOR_SAVE_ERROR })).toBeNull();
+  expect(a.update({ ok: true })).toBeNull();
 });

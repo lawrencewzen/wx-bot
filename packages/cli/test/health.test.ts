@@ -1,3 +1,4 @@
+import { CURSOR_SAVE_ERROR } from "@wx-bot/core";
 import { expect, test } from "bun:test";
 import { mkdtempSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -75,4 +76,14 @@ test("judge --liveness only flags a stopped or stuck run", () => {
   expect(judge(st({ state: "ok" }, { expired: true }), 120_000, "", true).ok).toBe(true);
   expect(judge(st({ state: "not_running" }), 120_000, "", true).ok).toBe(false);
   expect(judge(st({ state: "stalled", for_ms: 400_000 }), 120_000, "", true).ok).toBe(false);
+});
+
+test("health reports a checkpoint error without suggesting network or proxy changes", () => {
+  const status = st({ ...failing("http://old:1"), error: CURSOR_SAVE_ERROR });
+  const v = judge(status, 120_000, "http://new:2");
+  expect(v.ok).toBe(false);
+  expect(v.line).toContain("disk space");
+  expect(v.line).not.toContain("proxy");
+  expect(v.line).not.toContain("network");
+  expect(judge(status, 0, "", true).ok).toBe(true);
 });
