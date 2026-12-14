@@ -3,6 +3,7 @@ import { WxBotError } from "./errors.ts";
 import { appHeaders } from "./headers.ts";
 import { parseIlinkJson } from "./json.ts";
 import { baseName, splitText } from "./text.ts";
+import { sleep } from "./sleep.ts";
 import {
   BASE_INFO,
   DEFAULT_CDN_BASE,
@@ -136,7 +137,8 @@ export class IlinkClient {
   }
 
   /** Download and decrypt one CDN media item. */
-  async downloadMedia(media: CDNMedia, aesKeyOverride?: Uint8Array): Promise<Uint8Array> {
+  async downloadMedia(media: CDNMedia, aesKeyOverride?: Uint8Array, signal?: AbortSignal): Promise<Uint8Array> {
+    signal?.throwIfAborted();
     const key = aesKeyOverride && aesKeyOverride.length > 0 ? aesKeyOverride : parseAesKey(media.aes_key ?? "");
     let url: string;
     if (media.full_url) url = media.full_url;
@@ -147,26 +149,22 @@ export class IlinkClient {
     let lastErr: Error = new Error("cdn download failed");
     let attempts = 0;
     for (let attempt = 1; attempt <= DOWNLOAD_MAX_ATTEMPTS; attempt++) {
+      if (attempt > 1) await sleep(this.downloadRetryDelaysMs[attempt - 2] ?? 0, signal);
+      signal?.throwIfAborted();
       attempts = attempt;
       let resp: Response;
       try {
-        resp = await this.fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_ATTEMPT_TIMEOUT_MS) });
+        const timeout = AbortSignal.timeout(DOWNLOAD_ATTEMPT_TIMEOUT_MS);
+        resp = await this.fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
       } catch (err) {
         lastErr = err as Error;
-        if (attempt < DOWNLOAD_MAX_ATTEMPTS) {
-          await sleep(this.downloadRetryDelaysMs[attempt - 1] ?? 0);
-          continue;
-        }
-        break;
+        continue;
       }
 
       if (resp.status !== 200) {
         lastErr = new Error(`cdn download: status ${resp.status}`);
         await resp.body?.cancel();
-        if (retryableDownloadStatus(resp.status) && attempt < DOWNLOAD_MAX_ATTEMPTS) {
-          await sleep(this.downloadRetryDelaysMs[attempt - 1] ?? 0);
-          continue;
-        }
+        if (retryableDownloadStatus(resp.status)) continue;
         break;
       }
 
@@ -180,18 +178,16 @@ export class IlinkClient {
         encrypted = new Uint8Array(await resp.arrayBuffer());
       } catch (err) {
         lastErr = err as Error;
-        if (attempt < DOWNLOAD_MAX_ATTEMPTS) {
-          await sleep(this.downloadRetryDelaysMs[attempt - 1] ?? 0);
-          continue;
-        }
-        break;
+        continue;
       }
       if (encrypted.length > MAX_MEDIA_BYTES) {
         throw withAttemptCount(new WxBotError("too_large", "media too large (>100 MB)"), attempt);
       }
       // Decrypt after a successful download; do not retry crypto failures.
+      signal?.throwIfAborted();
       return this.crypto.decryptAesEcb(encrypted, key);
     }
+    signal?.throwIfAborted();
     throw withAttemptCount(lastErr, attempts);
   }
 
@@ -329,9 +325,4 @@ function withAttemptCount(err: Error, attempts: number): Error {
   const suffix = ` (${attempts} attempt${attempts === 1 ? "" : "s"})`;
   if (err instanceof WxBotError) return new WxBotError(err.kind, err.message + suffix, { cause: err });
   return new Error(`${err.message}${suffix}`, { cause: err });
-}
-
-function sleep(ms: number): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((r) => setTimeout(r, ms));
 }

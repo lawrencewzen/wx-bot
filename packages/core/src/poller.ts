@@ -1,6 +1,7 @@
 import type { IlinkClient } from "./client.ts";
 import { buildEvent, encodeEvent, type MediaSink, type WxEvent } from "./events.ts";
 import type { Inbox } from "./inbox.ts";
+import { sleep } from "./sleep.ts";
 import { ERR_CODE_EXPIRED, type IncomingMessage } from "./types.ts";
 
 /** Per-binding persisted state the poller needs. */
@@ -33,18 +34,6 @@ export interface PollerOptions {
 export type PollHealth = { ok: true } | { ok: false; error: string };
 
 export type PollerExit = "stopped" | "expired" | "deadline";
-
-const sleep = (ms: number, signal?: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    if (signal?.aborted) return resolve();
-    const t = setTimeout(done, ms);
-    function done() {
-      clearTimeout(t);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    }
-    signal?.addEventListener("abort", done, { once: true });
-  });
 
 /**
  * Long-polls getupdates and queues each message in the inbox. The cursor
@@ -130,8 +119,9 @@ export class Poller {
       let queued = true;
       for (const msg of resp.msgs ?? []) {
         try {
-          await this.handle(msg);
+          await this.handle(msg, signal);
         } catch (err) {
+          if (signal?.aborted) return "stopped";
           this.log("error", `queue message ${msg.message_id} failed; cursor unchanged: ${(err as Error).message}`);
           this.health({ ok: false, error: `queue message: ${(err as Error).message}` });
           queued = false;
@@ -155,7 +145,7 @@ export class Poller {
   }
 
   /** Queue one message; throws only when it could not be queued. */
-  private async handle(msg: IncomingMessage): Promise<void> {
+  private async handle(msg: IncomingMessage, signal?: AbortSignal): Promise<void> {
     const o = this.o;
     const wxid = msg.from_user_id;
     if (!o.allow.has(wxid)) {
@@ -170,7 +160,7 @@ export class Poller {
         this.log("error", `save context tokens: ${(err as Error).message}`);
       }
     }
-    const ev = await buildEvent(o.binding, msg, o.client, o.media, (m) => this.log("warn", m));
+    const ev = await buildEvent(o.binding, msg, o.client, o.media, (m) => this.log("warn", m), signal);
     if (!o.inbox.add(o.binding, ev.event_id, encodeEvent(ev))) return;
     try {
       await o.onQueued?.(ev);
