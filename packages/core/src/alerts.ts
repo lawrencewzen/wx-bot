@@ -5,6 +5,7 @@
 // - Agent side broken (queued messages not taken for a while): wx-bot tells
 //   the WeChat owner directly; see agentStalledText.
 
+import { CURSOR_LOAD_ERROR } from "./errors.ts";
 import { EVENT_SCHEMA, type WxEvent } from "./events.ts";
 import type { PollHealth } from "./poller.ts";
 
@@ -59,6 +60,7 @@ export class PollAlerts {
   ) {}
 
   update(h: PollHealth): { kind: "failing"; since: number; error: string } | { kind: "recovered"; since: number } | null {
+    if (!h.ok && h.error === CURSOR_LOAD_ERROR) return null;
     const now = this.now();
     if (h.ok) {
       const since = this.failingSince;
