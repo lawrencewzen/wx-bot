@@ -60,11 +60,11 @@ wx-bot 跑在**你自己的运行环境**里（不是用户的 Mac），作为 s
    写 `/etc` 若 Permission denied，把 `tee` 改成 `sudo tee`，上面的 `systemctl` 改成 `sudo systemctl`。`systemctl is-enabled wx-bot` 应为 `enabled`：系统服务随电脑开机自动启动，重启后不用管。`status` 应显示 `logged_in: true`、`delivery: pull`。再等 15 秒运行 `~/.local/bin/wx-bot health --binding muse --grace 0`，退出码必须为 0；否则按输出提示处理（最常见的是第 2 步的代理没写）。**每次重新扫码或改了 env 文件后都要 `systemctl restart wx-bot`**。运行环境会清掉 `/etc` 时见[运行环境会被替换时](#运行环境会被替换时)。
 
 5. **建 hook**：按 [`adapters/muse/wechat-hook.sh`](../../adapters/muse/wechat-hook.sh) 在 `~/hooks/scripts/` 下写检测脚本，套用你的 hook 脚本协议：
-   - `wx-bot inbox count --binding muse` 大于 0 时 `wake`（有新消息）；
-   - 否则运行 `wx-bot health --binding muse --liveness`，退出码非 0 时 `wake`（wx-bot 服务没在运行或卡住，唤醒文字以「wx-bot 异常：」开头并带上它的输出），同一个问题只唤醒一次、之后每小时最多再提醒一次。连不上微信、登录过期会以 alert 事件进收件箱，由上一条唤醒；
-   - 其余 `silent`。
+   - 运行 `wx-bot inbox check --binding muse`，它一次检查就绪事件数和空队列时的服务存活状态。退出码为 0 且数量大于 0 时 `wake`，数量为 0 时 `silent`；
+   - 退出码为 3 时 `wake`（服务没在运行或卡住，唤醒文字以「wx-bot 异常：」开头并带上它的输出），同一个问题只唤醒一次、之后每小时最多再提醒一次。连不上微信、登录过期会以 alert 事件进收件箱；
+   - 旧版不支持 `check`（退出码 2）时，示例脚本会回退到 `inbox count`，无就绪事件时再查 `health --liveness`。配置或收件箱错误按脚本的 `error:` 路径处理，不要当成服务停机。
 
-   轮询间隔：建 hook 时 **`poll_interval_secs` 设为 5**（平台下限，默认 60 太慢）。先 `hooks.dry_run` 检查（`count` 和 `health` 都不领取消息，dry run 不会吃掉消息），再 `hooks.enable`。运行环境会清掉 `/etc` 时见[运行环境会被替换时](#运行环境会被替换时)。
+   轮询间隔：建 hook 时 **`poll_interval_secs` 设为 5**（平台下限，默认 60 太慢）。先 `hooks.dry_run` 检查（检测不领取消息，dry run 不会吃掉消息），再 `hooks.enable`。运行环境会清掉 `/etc` 时见[运行环境会被替换时](#运行环境会被替换时)。
 
 6. **被唤醒后怎么做**（把这段**完整**写进 hook 唤醒你时要执行的指令）：
 
@@ -120,15 +120,9 @@ systemctl daemon-reload && systemctl enable --now wx-bot
 
 退出码为 0 即恢复。在 Muse 聊天里告诉用户：运行环境替换导致 systemd unit 丢失，已重装，登录态还在，不用扫码。
 
-**做法 B（hook 里先自拉起）**：检测脚本在 `health --liveness` 失败、准备 wake 时先跑一次 `wx-bot-keepalive`，收消息能马上恢复；仍要 wake，好让你按做法 A 把 unit 装回去。把第 5 步脚本里 liveness 那段换成：
+**做法 B（hook 里先自拉起）**：检测脚本在发现服务没在运行或卡住、准备 wake 时先跑一次 `wx-bot-keepalive`，收消息能马上恢复；仍要 wake，好让你按做法 A 把 unit 装回去。在第 5 步脚本的最后一个 `else` 分支中（即通过了每小时提醒限制），用以下内容替换从 `mkdir` 到 `echo` 的三行：
 
 ```sh
-if health="$("$WXBOT" health --binding "$BINDING" --liveness 2>&1)"; then
-	rm -f "$MARK"
-	echo "silent"
-elif [ -f "$MARK" ] && [ -z "$(find "$MARK" -mmin +60 2>/dev/null)" ]; then
-	echo "silent"
-else
 	ka=""
 	if [ -x "${HOME}/.local/bin/wx-bot-keepalive" ]; then
 		ka="$("${HOME}/.local/bin/wx-bot-keepalive" 2>&1 || true)"
@@ -136,7 +130,6 @@ else
 	mkdir -p "$(dirname "$MARK")"
 	touch "$MARK"
 	echo "wake: wx-bot 异常：$health${ka:+；keepalive: $ka}"
-fi
 ```
 
 keepalive 可能要跑十几秒（启动后再探活）。输出 `NEED_USER: …` 时把原因告诉用户；`restarted: …` 之后仍然按做法 A 重装 unit（先 `pkill` 再 `enable --now`，避免和 nohup 进程抢端口）。
