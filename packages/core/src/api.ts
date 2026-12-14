@@ -60,10 +60,11 @@ export async function claimWait(
   leaseMs: number,
   waitMs: number,
   signal?: AbortSignal,
+  renewable = false,
 ): Promise<QueuedEvent[]> {
   const deadline = Date.now() + waitMs;
   for (;;) {
-    const events = inbox.claim(bindings, limit, leaseMs);
+    const events = inbox.claim(bindings, limit, leaseMs, renewable);
     if (events.length > 0 || Date.now() >= deadline || signal?.aborted) return events;
     await new Promise<void>((resolve) => {
       const t = setTimeout(done, Math.min(500, Math.max(0, deadline - Date.now())));
@@ -90,7 +91,7 @@ export function createApiHandler(o: ApiOptions): (req: Request) => Promise<Respo
         if (req.method !== "GET") return new Response("method not allowed\n", { status: 405 });
         return new Response("ok\n", { headers: { "Content-Type": "text/plain; charset=utf-8" } });
       }
-      if (!["/v1/send", "/v1/status", "/v1/events", "/v1/events/ack"].includes(url.pathname)) {
+      if (!["/v1/send", "/v1/status", "/v1/events", "/v1/events/ack", "/v1/events/renew"].includes(url.pathname)) {
         return new Response("404 page not found\n", { status: 404 });
       }
       const expected: Record<string, string> = {
@@ -98,6 +99,7 @@ export function createApiHandler(o: ApiOptions): (req: Request) => Promise<Respo
         "/v1/status": "GET",
         "/v1/events": "GET",
         "/v1/events/ack": "POST",
+        "/v1/events/renew": "POST",
       };
       if (req.method !== expected[url.pathname]) return new Response("method not allowed\n", { status: 405 });
       if (!authorized(req)) return json(401, { error: "unauthorized" });
@@ -123,21 +125,37 @@ export function createApiHandler(o: ApiOptions): (req: Request) => Promise<Respo
           }
           const lease = durationParam(url.searchParams.get("lease"), "lease", PULL_LIMITS.defaultLeaseMs, 1000, PULL_LIMITS.maxLeaseMs);
           const wait = durationParam(url.searchParams.get("wait"), "wait", 0, 0, PULL_LIMITS.maxWaitMs);
-          const events = await claimWait(o.inbox, bindings, limit, lease, wait, req.signal);
-          return new Response(pullResponseBody(events) + "\n", { headers: { "Content-Type": "application/json" } });
+          const renewable = url.searchParams.get("renewable");
+          if (renewable !== null && renewable !== "1") throw new WxBotError("bad_request", "renewable must be 1 when specified");
+          const events = await claimWait(o.inbox, bindings, limit, lease, wait, req.signal, renewable === "1");
+          return new Response(pullResponseBody(events) + "\n", { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
         }
+        case "POST /v1/events/renew":
         case "POST /v1/events/ack": {
           if (!o.inbox) return json(500, { error: "inbox not configured" });
-          let body: { event_ids?: unknown };
+          let body: { event_ids?: unknown; lease_token?: unknown; lease?: unknown };
           try {
-            body = (await req.json()) as { event_ids?: unknown };
+            body = (await req.json()) as typeof body;
           } catch (err) {
             throw new WxBotError("bad_request", `invalid json: ${(err as Error).message}`);
           }
-          const ids = Array.isArray(body.event_ids) ? body.event_ids.filter((x): x is string => typeof x === "string") : [];
+          const rawIds: unknown[] = Array.isArray(body?.event_ids) ? body.event_ids : [];
+          const ids = rawIds.filter((x): x is string => typeof x === "string");
           if (ids.length === 0) throw new WxBotError("bad_request", "event_ids is required");
           if (!o.pullBindings?.length) throw new WxBotError("not_found", "no binding uses pull delivery");
-          return json(200, { acked: o.inbox.ack(o.pullBindings, ids) });
+          const token = body.lease_token;
+          if (token !== undefined && (typeof token !== "string" || !token.trim() || token.length > 128)) {
+            throw new WxBotError("bad_request", "invalid lease_token");
+          }
+          if (token && (ids.length > PULL_LIMITS.maxLimit || ids.length !== rawIds.length)) {
+            throw new WxBotError("bad_request", `event_ids must contain 1..${PULL_LIMITS.maxLimit} strings`);
+          }
+          if (route === "POST /v1/events/renew") {
+            if (!token || typeof body.lease !== "string" || !body.lease) throw new WxBotError("bad_request", "lease_token and lease are required");
+            const ms = durationParam(body.lease, "lease", PULL_LIMITS.defaultLeaseMs, 1000, PULL_LIMITS.maxLeaseMs);
+            return json(200, { renewed: o.inbox.renew(o.pullBindings, ids, token, ms) });
+          }
+          return json(200, { acked: o.inbox.ack(o.pullBindings, ids, token) });
         }
       }
       return new Response("404 page not found\n", { status: 404 });

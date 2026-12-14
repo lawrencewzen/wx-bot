@@ -1,6 +1,6 @@
 // Durable queue between the poller and delivery (webhook push or pull).
 // Every accepted message is written here before the iLink cursor advances.
-// Schema is identical to the Go implementation's inbox.db.
+// The events table remains identical to the Go implementation's inbox.db.
 
 export type SqlValue = string | number | null | Uint8Array;
 
@@ -31,6 +31,8 @@ const SCHEMA = [
 	done_at     INTEGER NOT NULL DEFAULT 0
 )`,
   `CREATE INDEX IF NOT EXISTS events_ready ON events (state, binding, seq)`,
+  // Keep optional ownership separate: no ALTER TABLE on existing inboxes.
+  `CREATE TABLE IF NOT EXISTS pull_leases (seq INTEGER PRIMARY KEY, token TEXT NOT NULL)`,
 ];
 
 export interface QueuedEvent {
@@ -42,6 +44,8 @@ export interface QueuedEvent {
   createdAt: number;
   attempts: number;
   lastError: string;
+  /** Shared by one opt-in pull batch, never embedded in the event payload. */
+  leaseToken?: string;
 }
 
 export interface InboxCounts {
@@ -59,6 +63,8 @@ export const PULL_LIMITS = {
 
 const marks = (n: number) => Array(n).fill("?").join(", ");
 
+const unowned = "NOT EXISTS (SELECT 1 FROM pull_leases WHERE seq = events.seq)";
+
 type Row = {
   seq: number;
   event_id: string;
@@ -67,6 +73,7 @@ type Row = {
   created_at: number;
   attempts: number;
   last_error: string;
+  unowned: number;
 };
 
 function toBytes(v: Row["payload"]): Uint8Array {
@@ -104,12 +111,12 @@ export class Inbox {
   }
 
   /** Lease up to limit ready events of bindings, oldest first. */
-  claim(bindings: string[], limit: number, leaseMs: number): QueuedEvent[] {
+  claim(bindings: string[], limit: number, leaseMs: number, renewable = false): QueuedEvent[] {
     if (bindings.length === 0 || limit <= 0) return [];
     return this.sql.transaction(() => {
       const now = this.now();
       const rows = this.sql.all<Row>(
-        `SELECT seq, event_id, binding, payload, created_at, attempts, last_error FROM events
+        `SELECT seq, event_id, binding, payload, created_at, attempts, last_error, ${unowned} AS unowned FROM events
          WHERE state = ? AND next_at <= ? AND lease_until <= ? AND binding IN (${marks(bindings.length)})
          ORDER BY seq LIMIT ?`,
         STATE_PENDING,
@@ -118,8 +125,11 @@ export class Inbox {
         ...bindings,
         limit,
       );
+      const leaseToken = renewable && rows.length ? crypto.randomUUID() : undefined;
       for (const r of rows) {
         this.sql.run(`UPDATE events SET lease_until = ?, attempts = attempts + 1 WHERE seq = ?`, now + leaseMs, r.seq);
+        if (leaseToken) this.sql.run("INSERT OR REPLACE INTO pull_leases (seq, token) VALUES (?, ?)", r.seq, leaseToken);
+        else if (!r.unowned) this.sql.run("DELETE FROM pull_leases WHERE seq = ?", r.seq);
       }
       return rows.map((r) => ({
         seq: r.seq,
@@ -129,6 +139,7 @@ export class Inbox {
         createdAt: r.created_at,
         attempts: r.attempts + 1,
         lastError: r.last_error,
+        ...(leaseToken ? { leaseToken } : {}),
       }));
     });
   }
@@ -177,10 +188,11 @@ export class Inbox {
   }
 
   /** Mark events done; when bindings is non-empty only those bindings' events. Returns how many changed. */
-  ack(bindings: string[], eventIds: string[]): number {
+  ack(bindings: string[], eventIds: string[], leaseToken?: string): number {
+    if (leaseToken !== undefined) return this.updateLease(bindings, eventIds, leaseToken);
     if (eventIds.length === 0) return 0;
     let q = `UPDATE events SET state = ?, done_at = ?, lease_until = 0
-             WHERE state = ? AND event_id IN (${marks(eventIds.length)})`;
+             WHERE state = ? AND event_id IN (${marks(eventIds.length)}) AND ${unowned}`;
     const params: SqlValue[] = [STATE_DONE, this.now(), STATE_PENDING, ...eventIds];
     if (bindings.length > 0) {
       q += ` AND binding IN (${marks(bindings.length)})`;
@@ -189,10 +201,39 @@ export class Inbox {
     return this.sql.run(q, ...params).changes;
   }
 
+  /** Refresh live pull leases from now, never shortening an existing deadline. */
+  renew(bindings: string[], eventIds: string[], token: string, leaseMs: number): number {
+    if (!(leaseMs >= 1000 && leaseMs <= PULL_LIMITS.maxLeaseMs)) return 0;
+    return this.updateLease(bindings, eventIds, token, leaseMs);
+  }
+
+  /** Check time after acquiring the writer lock. A stale owner cannot revive or ack a later claim. */
+  private updateLease(bindings: string[], ids: string[], token: string, leaseMs?: number): number {
+    if (!bindings.length || !ids.length || !token) return 0;
+    return this.sql.transaction(() => {
+      const now = this.now();
+      const set = leaseMs === undefined ? "state = 'done', done_at = ?, lease_until = 0" : "lease_until = MAX(lease_until, ?)";
+      // Durable Objects scope a request to one binding and cap SQL statements at 100 parameters.
+      const unique = [...new Set(ids)];
+      const size = Math.max(1, 100 - 4 - bindings.length);
+      let changed = 0;
+      for (let i = 0; i < unique.length; i += size) {
+        const part = unique.slice(i, i + size);
+        changed += this.sql.run(
+          `UPDATE events SET ${set} WHERE state = ? AND lease_until > ?
+           AND EXISTS (SELECT 1 FROM pull_leases WHERE seq = events.seq AND token = ?)
+           AND binding IN (${marks(bindings.length)}) AND event_id IN (${marks(part.length)})`,
+          now + (leaseMs ?? 0), STATE_PENDING, now, token, ...bindings, ...part,
+        ).changes;
+      }
+      return changed;
+    });
+  }
+
   /** Release a leased event so it becomes ready again at atMs. */
   retry(eventId: string, reason: string, atMs: number): void {
     this.sql.run(
-      `UPDATE events SET lease_until = 0, next_at = ?, last_error = ? WHERE event_id = ? AND state = ?`,
+      `UPDATE events SET lease_until = 0, next_at = ?, last_error = ? WHERE event_id = ? AND state = ? AND ${unowned}`,
       atMs,
       reason,
       eventId,
@@ -203,7 +244,7 @@ export class Inbox {
   /** Give up on an event; kept for inspection until pruned. */
   dead(eventId: string, reason: string): void {
     this.sql.run(
-      `UPDATE events SET state = ?, done_at = ?, lease_until = 0, last_error = ? WHERE event_id = ? AND state = ?`,
+      `UPDATE events SET state = ?, done_at = ?, lease_until = 0, last_error = ? WHERE event_id = ? AND state = ? AND ${unowned}`,
       STATE_DEAD,
       this.now(),
       reason,
@@ -250,6 +291,7 @@ export class Inbox {
       STATE_DEAD,
       cutoff,
     ).changes;
+    this.sql.run("DELETE FROM pull_leases WHERE NOT EXISTS (SELECT 1 FROM events WHERE seq = pull_leases.seq AND state = ?)", STATE_PENDING);
     return { expired, deleted };
   }
 
@@ -276,5 +318,7 @@ export function pullScope(pull: string[], want: string): string[] {
 /** JSON body for a pull response: {"events":[...]} with payloads embedded verbatim. */
 export function pullResponseBody(events: QueuedEvent[]): string {
   const dec = new TextDecoder();
-  return `{"events":[${events.map((e) => dec.decode(e.payload).trimEnd()).join(",")}]}`;
+  const token = events[0]?.leaseToken;
+  const extra = token ? `,"lease_token":${JSON.stringify(token)}` : "";
+  return `{"events":[${events.map((e) => dec.decode(e.payload).trimEnd()).join(",")}]${extra}}`;
 }

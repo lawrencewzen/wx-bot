@@ -97,3 +97,24 @@ test("events pull, lease, scoped ack, long poll", async () => {
   expect(await (await a.call("GET", "/v1/events?wait=5s")).json()).toEqual({ events: [{ event_id: "p:9" }] });
   expect(Date.now() - t0).toBeLessThan(1000);
 });
+
+test("opt-in renewable pull preserves event bodies and requires the current lease token", async () => {
+  const a = api();
+  a.inbox.add("p", "p:1", enc('{"event_id":"p:1"}\n'));
+  const post = (sub: string, args: object) => a.call("POST", "/v1/events/" + sub, JSON.stringify({ event_ids: ["p:1"], ...args }));
+  expect((await a.call("GET", "/v1/events?renewable=x")).status).toBe(400);
+  const r = await a.call("GET", "/v1/events?renewable=1&lease=60s");
+  expect(r.headers.get("Cache-Control")).toBe("no-store");
+  const { events, lease_token } = await r.json();
+  expect(events).toEqual([{ event_id: "p:1" }]);
+  expect(typeof lease_token).toBe("string");
+  expect(await (await a.call("GET", "/v1/events?renewable=1")).json()).toEqual({ events: [] });
+  expect((await post("renew", { lease: "60s" })).status).toBe(400);
+  expect((await post("renew", { lease_token, lease: "2h" })).status).toBe(400);
+  expect((await post("ack", { lease_token: null })).status).toBe(400);
+  expect(await (await post("ack", {})).json()).toEqual({ acked: 0 });
+  expect(await (await post("renew", { lease_token: "old", lease: "60s" })).json()).toEqual({ renewed: 0 });
+  expect(await (await post("renew", { lease_token, lease: "60s" })).json()).toEqual({ renewed: 1 });
+  expect(await (await post("ack", { lease_token })).json()).toEqual({ acked: 1 });
+  expect(await (await post("ack", { lease_token })).json()).toEqual({ acked: 0 });
+});

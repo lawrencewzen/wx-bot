@@ -140,3 +140,67 @@ test("pull helpers", () => {
   expect(pullResponseBody(inbox.claim(["a"], 5, 1000))).toBe('{"events":[{"event_id":"a:1"}]}');
   expect(pullResponseBody([])).toBe('{"events":[]}');
 });
+
+test("renewable pull fences each claim, including across restarts and legacy redelivery", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "lease-")), "inbox.db");
+  let now = 1_000_000;
+  const a = new Inbox(memorySql(path), () => now);
+  for (const id of ["a:1", "b:1"]) a.add(id[0]!, id, enc("{}"));
+  const [first, second] = a.claim(["a", "b"], 2, 60_000, true);
+  const old = first!.leaseToken!;
+  expect(old).toBeTruthy();
+  expect(second!.leaseToken).toBe(old);
+  const b = new Inbox(memorySql(path), () => now);
+  now += 30_000;
+  const ids = ["a:1", "b:1"];
+  expect(b.renew(["a"], ids, old, 60_000)).toBe(1);
+  expect(b.renew(["a"], ids, old, 1000)).toBe(1); // cannot shorten
+  expect(b.ack([], ids)).toBe(0);
+  b.retry("a:1", "late worker", now);
+  b.dead("a:1", "late worker");
+  now += 30_000;
+  expect(a.renew(["b"], ids, old, 60_000)).toBe(0);
+  expect(b.ack(["b"], ids, old)).toBe(0);
+  const next = b.claim(["a", "b"], 2, 60_000, true);
+  expect(next.map((e) => e.eventId)).toEqual(["b:1"]);
+  expect(next[0]!.leaseToken).not.toBe(old);
+  expect(a.ack(["b"], ids, old)).toBe(0);
+  expect(a.renew(["b"], ids, old, 60_000)).toBe(0);
+  expect(a.ack(["b"], ids, next[0]!.leaseToken)).toBe(1);
+  now += 30_000;
+  const legacy = b.claim(["a"], 1, 60_000);
+  expect(legacy[0]!.leaseToken).toBeUndefined();
+  expect(a.ack(["a"], ids, old)).toBe(0);
+  expect(a.ack(["a"], ids)).toBe(1);
+});
+
+test("retention removes owners without retaining a token on a requeued event", () => {
+  const db = memorySql();
+  let now = 10_000;
+  const a = new Inbox(db, () => now);
+  a.add("a", "a:1", enc("{}"));
+  const token = a.claim(["a"], 1, 1000, true)[0]!.leaseToken!;
+  now += 2000;
+  expect(a.prune(1500)).toEqual({ expired: 1, deleted: 0 });
+  expect(db.all("SELECT seq FROM pull_leases")).toEqual([]);
+  expect(a.requeueDead(["a"])).toBe(1);
+  a.claim(["a"], 1, 1000);
+  expect(a.renew(["a"], ["a:1"], token, 10_000)).toBe(0);
+  expect(a.ack(["a"], ["a:1"])).toBe(1);
+});
+
+test("renew and ack a full batch within the Durable Object SQL parameter limit", () => {
+  const db = memorySql();
+  const run = db.run;
+  db.run = (sql, ...params) => {
+    if (params.length > 100) throw new Error("too many SQL parameters");
+    return run(sql, ...params);
+  };
+  const a = new Inbox(db, () => 1_000_000);
+  const ids = Array.from({ length: 100 }, (_, i) => "a:" + i);
+  for (const id of ids) a.add("a", id, enc("{}"));
+  const token = a.claim(["a"], 100, 60_000, true)[0]!.leaseToken!;
+  expect(a.renew(["a"], [...ids.slice(0, 99), ids[0]!], token, 60_000)).toBe(99);
+  expect(a.renew(["a"], ids, token, 60_000)).toBe(100);
+  expect(a.ack(["a"], ids, token)).toBe(100);
+});
