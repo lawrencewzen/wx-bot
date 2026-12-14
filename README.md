@@ -107,6 +107,8 @@ wx-bot send --binding xiaox --to <wxid> --image ./a.jpg   # 还有 --file / --vi
 | 回滚 | `wx-bot update --version <版本>` |
 | 卸载 | `wx-bot uninstall --yes`（加 `--keep-data` 保留登录） |
 
+可选：`wx-bot update --gzip`（也可指定 `--version`）只在同一发布清单同时列出原文件和对应的 `.gz` 时下载压缩版，解压前后分别校验 SHA-256。清单不含 `.gz` 时下载并校验原文件；压缩版下载、校验或解压失败则停止，不换用其他来源。此模式下清单上限 128 KiB，程序下载及解压后各限 128 MiB。默认升级和安装脚本不变，当前发布流程只提供原文件。
+
 配置项 `chatlog_days`（整数，默认 `0` 关闭）开启后，收发原文按天追加到 `<state_dir>/chatlog/<binding>/<YYYY-MM-DD>.jsonl`，并保留最近 N 天；改回 `0` 只停止写入，不删已有文件。聊天记录是隐私数据，默认不写。查询用 `wx-bot chatlog --since 24h`（可加 `--with <wxid>`、`--binding`、`--limit`、`--json`）；未开启且没有历史文件时退出码 1，并提示如何打开。
 
 v0.4.0 之前的版本，重跑一遍 `install.sh` 即可升级。也可以直接让 Agent「把 wx-bot 升级到最新版」。

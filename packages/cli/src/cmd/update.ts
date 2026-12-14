@@ -3,17 +3,19 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { compressedRelease } from "../compressed-release.ts";
 import { FlagError, parseFlags, usageLines } from "../flags.ts";
 
 const RELEASES = process.env.WXBOT_RELEASE_BASE ?? "https://github.com/lawrencewzen/wx-bot/releases";
 
 const SPEC = {
+  gzip: { type: "bool", usage: "prefer a checksummed .gz binary when listed in the release" },
   check: { type: "bool", usage: "only report whether a newer release exists" },
   version: { type: "string", usage: "install this release tag (e.g. v0.4.0) instead of the latest; also for rollback", default: "" },
   "no-restart": { type: "bool", usage: "do not restart a running wx-bot service" },
 } as const;
 
-const USAGE = `usage: wx-bot update [--check] [--version vX.Y.Z] [--no-restart]
+const USAGE = `usage: wx-bot update [--check] [--gzip] [--version vX.Y.Z] [--no-restart]
 
 Downloads the release for this platform, verifies its sha256, replaces this
 binary and restarts a running wx-bot service. Config, login state and inbox
@@ -120,7 +122,7 @@ export function restartService(): string {
 }
 
 export async function cmdUpdate(current: string, args: string[]): Promise<number> {
-  let v: { check: boolean; version: string; "no-restart": boolean };
+  let v: { gzip: boolean; check: boolean; version: string; "no-restart": boolean };
   try {
     const p = parseFlags(args, SPEC);
     if (p.rest.length) throw new FlagError(`unexpected argument: ${p.rest[0]}`);
@@ -162,12 +164,16 @@ export async function cmdUpdate(current: string, args: string[]): Promise<number
   let bin: Uint8Array;
   let sums: string;
   try {
-    sums = new TextDecoder().decode(await download(`${base}/checksums.txt`));
-    const want = sums.split("\n").map((l) => l.trim().split(/\s+/)).find((f) => f[1] === asset)?.[0];
-    if (!want) throw new Error(`checksums.txt has no entry for ${asset}`);
-    bin = await download(`${base}/${asset}`);
-    const got = createHash("sha256").update(bin).digest("hex");
-    if (got !== want) throw new Error(`sha256 mismatch for ${asset}: got ${got}, want ${want}`);
+    if (v.gzip) {
+      ({ sums, bin } = await compressedRelease(base, asset));
+    } else {
+      sums = new TextDecoder().decode(await download(`${base}/checksums.txt`));
+      const want = sums.split("\n").map((l) => l.trim().split(/\s+/)).find((f) => f[1] === asset)?.[0];
+      if (!want) throw new Error(`checksums.txt has no entry for ${asset}`);
+      bin = await download(`${base}/${asset}`);
+      const got = createHash("sha256").update(bin).digest("hex");
+      if (got !== want) throw new Error(`sha256 mismatch for ${asset}: got ${got}, want ${want}`);
+    }
   } catch (err) {
     return console.error(`wx-bot update: ${(err as Error).message}`), 1;
   }
