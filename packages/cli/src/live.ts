@@ -1,5 +1,6 @@
 import { allowlist, IlinkClient, WxBotError, type MediaSink } from "@wx-bot/core";
-import { writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { open, rename, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { findBinding, type Binding, type Config } from "./config.ts";
 import { mkdir0700 } from "./fsutil.ts";
@@ -39,8 +40,24 @@ export function fileMediaSink(mediaDir: string): MediaSink {
     const day = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
     const dir = join(mediaDir, m.binding, day);
     mkdir0700(dir);
-    const path = join(dir, `${m.messageId}_${m.fileName}`);
-    writeFileSync(path, m.data, { mode: 0o600 });
+    const name = `${m.messageId}_${m.fileName}`;
+    if (/[\\/]/.test(name)) throw new Error("invalid media filename");
+    const path = join(dir, name);
+    // A replay can target a file already referenced by an inbox event. Keep
+    // that file readable until the replacement has been written in full.
+    const tmp = join(dir, `.tmp-${randomBytes(12).toString("hex")}`);
+    const file = await open(tmp, "wx", 0o600);
+    try {
+      try {
+        await file.writeFile(m.data);
+      } finally {
+        await file.close();
+      }
+      await rename(tmp, path);
+    } catch (err) {
+      await unlink(tmp).catch(() => {});
+      throw err;
+    }
     return { path: resolve(path) };
   };
 }
