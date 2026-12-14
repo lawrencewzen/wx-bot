@@ -244,7 +244,9 @@ export class IlinkClient {
   /** POST ciphertext to the CDN; returns the x-encrypted-param download param. */
   private async uploadBytes(url: string, data: Uint8Array): Promise<string> {
     let lastErr: Error = new Error("cdn upload failed");
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    // Space the existing three CDN attempts; never retry sendmessage here.
+    for (const delay of [0, 1_000, 3_000]) {
+      if (delay) await sleep(delay);
       let resp: Response;
       try {
         resp = await this.fetch(url, {
