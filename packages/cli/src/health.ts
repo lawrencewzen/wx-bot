@@ -9,6 +9,8 @@ export interface HealthFile {
   pid: number;
   started_at: string;
   updated_at: string;
+  /** Creation time of the saved login used by this poller, when available. */
+  session_created_at?: string;
   last_ok_at?: string;
   failing_since?: string;
   failures: number;
@@ -24,6 +26,13 @@ export const STALE_MS = 5 * 60_000;
 export const healthPath = (stateDir: string, binding: string) => join(stateDir, binding, "health.json");
 
 const iso = (ms: number) => new Date(ms).toISOString();
+
+/** Compare only timestamps in Store.saveSession's format, never credentials. */
+export function sessionStamp(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  const ms = Date.parse(value);
+  if (Number.isFinite(ms) && iso(ms) === value) return value;
+}
 
 /** The proxy Bun's fetch uses for https URLs, with user:password removed. */
 export function proxyFromEnv(env: Record<string, string | undefined> = process.env): string {
@@ -44,9 +53,11 @@ export class HealthWriter {
   constructor(
     private readonly path: string,
     private readonly now: () => number = Date.now,
+    sessionCreatedAt?: string,
   ) {
     const t = iso(this.now());
     this.h = { pid: process.pid, started_at: t, updated_at: t, failures: 0, proxy: proxyFromEnv() };
+    this.h.session_created_at = sessionStamp(sessionCreatedAt);
     this.write();
   }
 

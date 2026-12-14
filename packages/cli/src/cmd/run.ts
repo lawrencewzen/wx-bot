@@ -106,7 +106,7 @@ async function runMain(configPath: string): Promise<number> {
     }
     live.set(b.name, lb);
     const plog = logger({ component: "poller", binding: b.name });
-    const health = new HealthWriter(healthPath(cfg.state_dir, b.name));
+    const health = new HealthWriter(healthPath(cfg.state_dir, b.name), Date.now, lb.session.created_at);
     if (health.proxy) plog("info", "using proxy", { proxy: health.proxy });
     const alerts = new PollAlerts();
     const queueAlert = (info: AlertInfo) => {

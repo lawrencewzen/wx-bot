@@ -2,7 +2,7 @@ import { loadConfig } from "../config.ts";
 import { parseDuration } from "../duration.ts";
 import { FlagError, parseFlags } from "../flags.ts";
 import { ago, describePoll, proxyFromEnv } from "../health.ts";
-import { statusOf, type BindingStatus } from "./status.ts";
+import { LOGIN_CHANGED_HINT, statusOf, type BindingStatus } from "./status.ts";
 
 const USAGE = `usage: wx-bot health [--binding B] [--grace 2m] [--liveness]
 
@@ -35,6 +35,7 @@ export function judge(st: BindingStatus, graceMs: number, shellProxy: string, li
     if (st.poll.state === "not_running" || st.poll.state === "stalled") return judge(st, graceMs, shellProxy);
     return { ok: true, line: `${n}: running (${describePoll(st.poll)})` };
   }
+  if (st.login_changed) return { ok: false, line: `${n}: ${LOGIN_CHANGED_HINT}` };
   if (st.expired) return { ok: false, line: `${n}: login expired; run \`wx-bot login ${n}\`, then restart the service` };
   if (!st.logged_in) return { ok: false, line: `${n}: not logged in; run \`wx-bot login ${n}\`, then restart the service` };
   const p = st.poll;
