@@ -93,3 +93,17 @@ test("expired session surfaces as kind expired", async () => {
   expect(err).toBeInstanceOf(WxBotError);
   expect(err.kind).toBe("expired");
 });
+
+test("sendmessage errcode stops later chunks even when ret is zero or absent", async () => {
+  for (const reply of [{ errcode: 1 }, { ret: 0, errcode: "1" }]) {
+    let calls = 0;
+    const client = new IlinkClient(
+      { bot_token: "t", base_url: "https://ilink.test", ilink_bot_id: "b", ilink_user_id: "o" },
+      { fetch: async () => { calls++; return Response.json(reply); } },
+    );
+    client.contextTokens.set("o", "ctx");
+    const send = sendMessage(client, allowlist("o"), { binding: "b", to: "o", text: "x".repeat(2001) });
+    await expect(send).rejects.toMatchObject({ kind: "upstream", message: "/ilink/bot/sendmessage: errcode=1" });
+    expect(calls).toBe(1);
+  }
+});

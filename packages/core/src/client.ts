@@ -302,7 +302,10 @@ export class IlinkClient {
     if (ret === ERR_CODE_EXPIRED || errcode === ERR_CODE_EXPIRED) {
       throw new WxBotError("expired", `${path}: ilink session expired (errcode -14)`);
     }
-    if (path === "/ilink/bot/sendmessage" && ret !== 0) throw new WxBotError("upstream", `${path}: ret=${ret}`);
+    if (path === "/ilink/bot/sendmessage") {
+      if (ret !== 0) throw new WxBotError("upstream", `${path}: ret=${ret}`);
+      if (errcode !== 0) throw new WxBotError("upstream", `${path}: errcode=${errcode}`);
+    }
     return parsed as T;
   }
 }
