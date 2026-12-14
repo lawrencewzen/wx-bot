@@ -98,6 +98,7 @@ export class WxBinding extends DurableObject<Env> {
   private readonly inbox: Inbox;
   private client?: IlinkClient;
   private pollAbort?: AbortController;
+  private alarmStartedAt: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -186,6 +187,8 @@ export class WxBinding extends DurableObject<Env> {
       webhook_host: cfg.webhook?.url ? new URL(cfg.webhook.url).host : "",
       inbox: counts,
       login: (await this.ctx.storage.get<LoginState>(K.login))?.status,
+      // getAlarm can be null throughout a running alarm. Neither field proves connectivity.
+      alarm: { scheduled_at_ms: await this.ctx.storage.getAlarm(), running_since_ms: this.alarmStartedAt },
     };
   }
 
@@ -295,6 +298,15 @@ export class WxBinding extends DurableObject<Env> {
   // ---------- alarm: login, polling, delivery ----------
 
   override async alarm(): Promise<void> {
+    this.alarmStartedAt = Date.now();
+    try {
+      await this.#runAlarmSlice();
+    } finally {
+      this.alarmStartedAt = null;
+    }
+  }
+
+  async #runAlarmSlice(): Promise<void> {
     const deadline = Date.now() + ALARM_SLICE_MS;
     const name = await this.ctx.storage.get<string>(K.binding);
     if (!name) return;
