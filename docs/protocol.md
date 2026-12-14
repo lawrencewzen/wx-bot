@@ -149,6 +149,16 @@ wx-bot inbox pull  [--binding B] [--limit 20] [--lease 5m] [--wait 0s]
 wx-bot inbox ack   <event_id>...
 ```
 
+**可选：通过本地服务等待新消息**。确认 `wx-bot run` 使用同一配置和收件箱后，可让它在事件入库时直接唤醒等待中的拉取，省去跨进程读库最多约 500ms 的轮询间隔：
+
+```bash
+wx-bot inbox pull --via local-api --binding muse --wait 30s
+```
+
+仅适用于指定的单个 pull binding，参数范围和普通租约不变。使用配置中的 `local_api.listen`（数字回环地址，如 `127.0.0.1:18790` 或 `[::1]:18790`）和 `local_api.token`。如设置了 HTTP 代理，需在 `no_proxy` 或 `NO_PROXY` 中明确排除该主机（如 `127.0.0.1` 或 `[::1]`，不带端口）。如大小写两项均非空，两项均需包含该主机。使用同一配置的 `inbox ack` 确认处理完的事件。
+
+服务未运行时可在调用前选择原有命令（省略 `--via`，直接读库）。一旦选择本地 API，不跟随跳转、不自动重试或改为读库。中断或响应丢失时事件可能已被领取，请等租约到期再取，并按 `event_id` 去重。
+
 **本地 HTTP**（`wx-bot run` 期间，鉴权同第 5 节）：
 
 ```

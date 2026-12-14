@@ -1,3 +1,4 @@
+import { pullLocalApi } from "../inbox-api.ts";
 import { PULL_LIMITS, pullResponseBody, pullScope, claimWait } from "@wx-bot/core";
 import { findBinding, inboxPath, loadConfig, pullBindings } from "../config.ts";
 import { formatDuration, parseDuration } from "../duration.ts";
@@ -18,9 +19,14 @@ pull    claims events and prints {"events": [...]}; unacked events return after 
 ack     marks events handled and prints {"acked": N}.
 requeue puts dead events back on the queue and prints {"requeued": N}.
         With no event_id, every dead event of the binding (or all bindings) is requeued.
+
+For immediate wake-ups from a running local daemon:
+  wx-bot inbox pull --via local-api --binding B [--limit N] [--lease 5m] --wait 30s
+This never falls back to SQLite. Omit --via for the usual direct database pull.
 `;
 
 const SPEC = {
+  via: { type: "string", usage: "pull via local-api instead of SQLite" },
   binding: { type: "string", usage: "restrict to this binding (default: all)", default: "" },
   limit: { type: "int", usage: "max events to claim", default: PULL_LIMITS.defaultLimit },
   lease: { type: "string", usage: "how long claimed events stay hidden before redelivery", default: "5m0s" },
@@ -38,6 +44,11 @@ export async function cmdInbox(configPath: string, args: string[]): Promise<numb
     return process.stderr.write(USAGE), 2;
   }
   const v = parsed.values;
+  if (v.via !== undefined && (sub !== "pull" || v.via !== "local-api" || !v.binding || parsed.rest.length)) {
+    return console.error("wx-bot inbox: use pull --via local-api --binding B"), 2;
+  }
+  // The flag parser stops at a positional argument. Never ignore a misplaced transport choice.
+  if (sub === "pull" && parsed.rest.some((arg) => /^--?via(?:=|$)/.test(arg))) return process.stderr.write(USAGE), 2;
   let leaseMs: number;
   let waitMs: number;
   try {
@@ -64,7 +75,15 @@ export async function cmdInbox(configPath: string, args: string[]): Promise<numb
       return console.error(`wx-bot inbox: ${(err as Error).message}`), 1;
     }
   }
-  let box;
+  if (sub === "pull") {
+    if (v.limit < 1 || v.limit > PULL_LIMITS.maxLimit) return console.error(`wx-bot inbox: --limit must be 1..${PULL_LIMITS.maxLimit}`), 2;
+    if (leaseMs < 1000 || leaseMs > PULL_LIMITS.maxLeaseMs) return console.error(`wx-bot inbox: --lease must be 1s..${formatDuration(PULL_LIMITS.maxLeaseMs)}`), 2;
+    if (waitMs < 0 || waitMs > PULL_LIMITS.maxWaitMs) return console.error(`wx-bot inbox: --wait must be 0..${formatDuration(PULL_LIMITS.maxWaitMs)}`), 2;
+    if (v.via === "local-api") {
+      return runPull((signal) => pullLocalApi(cfg.local_api, v.binding, v.limit, leaseMs, waitMs, signal));
+    }
+  }
+  let box: ReturnType<typeof openInbox>;
   try {
     mkdir0700(cfg.state_dir);
     box = openInbox(inboxPath(cfg));
@@ -77,18 +96,7 @@ export async function cmdInbox(configPath: string, args: string[]): Promise<numb
         console.log(box.count(scope));
         return 0;
       case "pull": {
-        if (v.limit < 1 || v.limit > PULL_LIMITS.maxLimit) return console.error(`wx-bot inbox: --limit must be 1..${PULL_LIMITS.maxLimit}`), 2;
-        if (leaseMs < 1000 || leaseMs > PULL_LIMITS.maxLeaseMs) return console.error(`wx-bot inbox: --lease must be 1s..${formatDuration(PULL_LIMITS.maxLeaseMs)}`), 2;
-        if (waitMs < 0 || waitMs > PULL_LIMITS.maxWaitMs) return console.error(`wx-bot inbox: --wait must be 0..${formatDuration(PULL_LIMITS.maxWaitMs)}`), 2;
-        const ctl = new AbortController();
-        const stop = () => ctl.abort();
-        process.once("SIGINT", stop);
-        process.once("SIGTERM", stop);
-        const events = await claimWait(box, scope, v.limit, leaseMs, waitMs, ctl.signal);
-        process.off("SIGINT", stop);
-        process.off("SIGTERM", stop);
-        console.log(pullResponseBody(events));
-        return 0;
+        return await runPull(async (signal) => pullResponseBody(await claimWait(box, scope, v.limit, leaseMs, waitMs, signal)));
       }
       case "ack": {
         if (parsed.rest.length === 0) return process.stderr.write(USAGE), 2;
@@ -108,5 +116,21 @@ export async function cmdInbox(configPath: string, args: string[]): Promise<numb
     return 1;
   } finally {
     box.close();
+  }
+}
+
+async function runPull(claim: (signal: AbortSignal) => Promise<string>): Promise<number> {
+  const ctl = new AbortController();
+  const stop = () => ctl.abort();
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  try {
+    console.log(await claim(ctl.signal));
+    return 0;
+  } catch (err) {
+    return console.error(`wx-bot inbox: ${(err as Error).message}`), 1;
+  } finally {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
   }
 }
