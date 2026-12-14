@@ -64,8 +64,9 @@ export async function claimWait(
 ): Promise<QueuedEvent[]> {
   const deadline = Date.now() + waitMs;
   for (;;) {
+    if (signal?.aborted) return [];
     const events = inbox.claim(bindings, limit, leaseMs, renewable);
-    if (events.length > 0 || Date.now() >= deadline || signal?.aborted) return events;
+    if (events.length > 0 || Date.now() >= deadline) return events;
     await new Promise<void>((resolve) => {
       const t = setTimeout(done, Math.min(500, Math.max(0, deadline - Date.now())));
       const off = inbox.onAdd(done);

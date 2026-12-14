@@ -80,6 +80,32 @@ test("send multipart upload", async () => {
   expect(a.sent[1]!.text).toBe(`it's "fine" $HOME`);
 });
 
+test("cancelled pulls do not lease events before the first claim or after waking", async () => {
+  for (const timing of ["initial", "cancel-first", "add-first"]) {
+    const a = api();
+    const ctl = new AbortController();
+    const add = () => a.inbox.add("p", "p:1", enc('{"event_id":"p:1"}'));
+    if (timing === "initial") {
+      add();
+      ctl.abort();
+    }
+    const pending = a.handle(new Request("http://local/v1/events?wait=5s&renewable=1", {
+      headers: { Authorization: "Bearer tok" },
+      signal: ctl.signal,
+    }));
+    if (timing === "cancel-first") {
+      ctl.abort();
+      add();
+    }
+    if (timing === "add-first") {
+      add();
+      ctl.abort();
+    }
+    expect(await (await pending).json()).toEqual({ events: [] });
+    expect(a.inbox.claim(["p"], 1, 1000)[0]?.attempts).toBe(1);
+  }
+});
+
 test("events pull, lease, scoped ack, long poll", async () => {
   const a = api();
   a.inbox.add("p", "p:1", enc('{"event_id":"p:1"}\n'));
