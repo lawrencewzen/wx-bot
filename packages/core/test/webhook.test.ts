@@ -132,3 +132,83 @@ test("non-2xx body is capped at ~2KB and quoted in the error", async () => {
     expect(e.message.length).toBeLessThan(e.body.length);
   }
 });
+
+test("a stopped webhook worker does not take another lease", async () => {
+  const inbox = new Inbox(memorySql());
+  inbox.add("a", "a:1", enc("msg"));
+  const signal = AbortSignal.abort();
+  const fetch = async () => new Response(null, { status: 204 });
+  expect(await deliverNext(inbox, "a", { url: "https://hook.test" }, { fetch, signal })).toBe("idle");
+  expect(inbox.claim(["a"], 1, 1000)[0]?.attempts).toBe(1);
+});
+
+test("stopping a webhook during POST or an incomplete 400 leaves it retryable", async () => {
+  for (const phase of ["post", "body"]) {
+    let now = 1000;
+    const inbox = new Inbox(memorySql(), () => now);
+    inbox.add("a", "a:1", enc("msg"));
+    const ctl = new AbortController();
+    const fetch = async (_url: string | URL | Request, init?: RequestInit) => {
+      if (phase === "post") {
+        ctl.abort();
+        init?.signal?.throwIfAborted();
+        return new Response(null, { status: 204 });
+      }
+      return new Response(new ReadableStream({
+        pull(controller) {
+          ctl.abort();
+          controller.error(new Error("read interrupted"));
+        },
+      }), { status: 400 });
+    };
+    const opts = { signal: ctl.signal, fetch, now: () => now };
+    expect(await deliverNext(inbox, "a", { url: "https://hook.test" }, opts)).toBe("retry");
+    expect(inbox.stats("a")).toEqual({ pending: 1, dead: 0 });
+    expect(inbox.nextReadyAt(["a"])).toBe(now + 2000);
+    now += 2000;
+    expect(inbox.claim(["a"], 1, 1000)[0]?.eventId).toBe("a:1");
+  }
+});
+
+test("a 2xx is delivered even if discarding the response body fails during shutdown", async () => {
+  const inbox = new Inbox(memorySql());
+  inbox.add("a", "a:1", enc("msg"));
+  const ctl = new AbortController();
+  const fetch = async () => new Response(new ReadableStream({
+    cancel() {
+      ctl.abort();
+      throw new Error("discard interrupted");
+    },
+  }));
+  expect(await deliverNext(inbox, "a", { url: "https://hook.test" }, { fetch, signal: ctl.signal })).toBe("delivered");
+  expect(inbox.stats("a")).toEqual({ pending: 0, dead: 0 });
+});
+
+test("an interrupted body still honors an observed rate limit", async () => {
+  const inbox = new Inbox(memorySql(), () => 1000);
+  inbox.add("a", "a:1", enc("msg"));
+  const ctl = new AbortController();
+  let first = true;
+  const fetch = async () => new Response(new ReadableStream({
+    pull(controller) {
+      if (first) {
+        first = false;
+        controller.enqueue(enc("Rate limit exceeded: "));
+      } else {
+        ctl.abort();
+        controller.error(new Error("read interrupted"));
+      }
+    },
+  }, { highWaterMark: 0 }), { status: 400 });
+  const opts = { signal: ctl.signal, fetch, now: () => 1000 };
+  expect(await deliverNext(inbox, "a", { url: "https://hook.test" }, opts)).toBe("retry");
+  expect(inbox.nextReadyAt(["a"])).toBe(61_000);
+});
+
+test("a fetch error response is not a confirmed 2xx", async () => {
+  const inbox = new Inbox(memorySql());
+  inbox.add("a", "a:1", enc("msg"));
+  const fetch = async () => Response.error();
+  expect(await deliverNext(inbox, "a", { url: "https://hook.test" }, { fetch })).toBe("retry");
+  expect(inbox.stats("a")).toEqual({ pending: 1, dead: 0 });
+});

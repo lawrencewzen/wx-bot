@@ -228,7 +228,7 @@ async function webhookWorker(box: Inbox, binding: string, cfg: Config, signal: A
   while (!signal.aborted) {
     let out;
     try {
-      out = await deliverNext(box, binding, webhook, { log: (m) => wlog("warn", m) });
+      out = await deliverNext(box, binding, webhook, { signal, log: (m) => wlog("warn", m) });
     } catch (err) {
       wlog("error", "claim", { err: (err as Error).message });
       out = "idle";

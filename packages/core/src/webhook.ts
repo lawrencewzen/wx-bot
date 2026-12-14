@@ -50,14 +50,14 @@ export function retryBackoffMs(attempt: number, err?: unknown): number {
   return Math.min(d, MAX_BACKOFF_MS);
 }
 
-/** First ~2KB of a non-2xx body for logs and rate-limit detection. Read failures are ignored. */
-async function peekErrorBody(resp: Response): Promise<string> {
+/** First ~2KB of a non-2xx body for logs and rate-limit detection. An aborted read is not a confirmed rejection. */
+async function peekErrorBody(resp: Response, signal: AbortSignal): Promise<string> {
+  const buf = new Uint8Array(MAX_ERROR_BODY);
+  let n = 0;
   try {
     const reader = resp.body?.getReader();
     if (!reader) return "";
     try {
-      const buf = new Uint8Array(MAX_ERROR_BODY);
-      let n = 0;
       while (n < buf.length) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -68,9 +68,13 @@ async function peekErrorBody(resp: Response): Promise<string> {
       }
       return new TextDecoder().decode(buf.subarray(0, n));
     } finally {
-      await reader.cancel().catch(() => undefined);
+      void reader.cancel().catch(() => undefined);
     }
   } catch {
+    // Preserve an observed rate limit, but don't mistake an interrupted read
+    // for an empty permanent rejection.
+    if (signal.aborted && RATE_LIMIT_RE.test(new TextDecoder().decode(buf.subarray(0, n)))) return "rate limit";
+    signal.throwIfAborted();
     return "";
   }
 }
@@ -83,7 +87,12 @@ export async function signBody(secret: string, body: Uint8Array): Promise<string
 }
 
 /** POST one encoded event. Throws WebhookStatusError on non-2xx. */
-export async function postWebhook(cfg: WebhookConfig, body: Uint8Array, fetchImpl: FetchLike = fetch): Promise<void> {
+export async function postWebhook(
+  cfg: WebhookConfig,
+  body: Uint8Array,
+  fetchImpl: FetchLike = fetch,
+  signal?: AbortSignal,
+): Promise<void> {
   if (!cfg.url) throw new Error("webhook url is empty");
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (cfg.key) headers[cfg.keyHeader || "Authorization"] = (cfg.keyPrefix ?? "Bearer ") + cfg.key;
@@ -91,21 +100,32 @@ export async function postWebhook(cfg: WebhookConfig, body: Uint8Array, fetchImp
     headers["X-WxBot-Signature"] = await signBody(cfg.secret, body);
     headers["X-WxBot-Timestamp"] = String(Math.floor(Date.now() / 1000));
   }
+  signal?.throwIfAborted();
+  const timeout = AbortSignal.timeout(WEBHOOK_TIMEOUT_MS);
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const resp = await fetchImpl(cfg.url, {
     method: "POST",
     headers,
     body: bytes(body),
-    signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+    signal: requestSignal,
     redirect: "manual",
   });
-  if (resp.status < 300) {
-    await resp.body?.cancel();
+  if (resp.status >= 200 && resp.status < 300) {
+    // A confirmed delivery must not be retried just because cleanup failed.
+    void resp.body?.cancel().catch(() => undefined);
     return;
   }
-  throw new WebhookStatusError(resp.status, await peekErrorBody(resp));
+  throw new WebhookStatusError(resp.status, await peekErrorBody(resp, requestSignal));
 }
 
 export type DeliveryOutcome = "idle" | "delivered" | "retry" | "dead";
+
+interface DeliveryOptions {
+  fetch?: FetchLike;
+  now?: () => number;
+  log?: (msg: string) => void;
+  signal?: AbortSignal;
+}
 
 /**
  * Claim and deliver the oldest ready event of binding. A failure is retried
@@ -115,8 +135,9 @@ export async function deliverNext(
   inbox: Inbox,
   binding: string,
   cfg: WebhookConfig,
-  opts: { fetch?: FetchLike; leaseMs?: number; now?: () => number; log?: (msg: string) => void } = {},
+  opts: DeliveryOptions & { leaseMs?: number } = {},
 ): Promise<DeliveryOutcome> {
+  if (opts.signal?.aborted) return "idle";
   const [ev] = inbox.claim([binding], 1, opts.leaseMs ?? 2 * 60_000);
   if (!ev) return "idle";
   return deliverEvent(inbox, ev, cfg, opts);
@@ -126,15 +147,15 @@ export async function deliverEvent(
   inbox: Inbox,
   ev: QueuedEvent,
   cfg: WebhookConfig,
-  opts: { fetch?: FetchLike; now?: () => number; log?: (msg: string) => void } = {},
+  opts: DeliveryOptions = {},
 ): Promise<DeliveryOutcome> {
   const now = opts.now ?? Date.now;
   try {
-    await postWebhook(cfg, ev.payload, opts.fetch);
+    await postWebhook(cfg, ev.payload, opts.fetch, opts.signal);
     inbox.ack([], [ev.eventId]);
     return "delivered";
   } catch (err) {
-    const reason = (err as Error).message;
+    const reason = err instanceof Error ? err.message : "webhook request failed";
     if (isPermanent(err)) {
       opts.log?.(`webhook rejected ${ev.eventId}; giving up: ${reason}`);
       inbox.dead(ev.eventId, reason);
