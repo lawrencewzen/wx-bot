@@ -51,6 +51,7 @@ export function buildAlertEvent(binding: string, toBotId: string, info: AlertInf
  */
 export class PollAlerts {
   private failingSince = 0;
+  private lastUpdate = 0;
   private alerted = false;
 
   constructor(
@@ -60,6 +61,10 @@ export class PollAlerts {
 
   update(h: PollHealth): { kind: "failing"; since: number; error: string } | { kind: "recovered"; since: number } | null {
     const now = this.now();
+    // Preserve observed grace time across clock rollbacks. Once alerted,
+    // keep the same incident timestamp for the matching recovery event.
+    if (this.failingSince && !this.alerted && now < this.lastUpdate) this.failingSince -= this.lastUpdate - now;
+    this.lastUpdate = now;
     if (h.ok) {
       const since = this.failingSince;
       const was = this.alerted;
