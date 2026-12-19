@@ -267,3 +267,45 @@ test(
   },
   25_000,
 );
+
+test("run owns its state_dir across ports until exit, without blocking inbox commands", async () => {
+  const config = () => {
+    const dir = mkdtempSync(join(tmpdir(), "wxowner-"));
+    const path = join(dir, "config.json");
+    // Each daemon asks for its own port. No sessions or outbound requests.
+    writeFileSync(path, JSON.stringify({
+      state_dir: join(dir, "state"),
+      local_api: { listen: "127.0.0.1:0" },
+      bindings: [{ name: "muse", delivery: "pull" }],
+    }));
+    return path;
+  };
+  const start = async (path: string, name: string) => {
+    const log = `${path}.${name}.log`;
+    const fd = openSync(log, "w");
+    const proc = Bun.spawn([process.execPath, MAIN, "--config", path, "run"], { stdout: "ignore", stderr: fd });
+    childProcs.push(proc);
+    closeSync(fd);
+    await until(() => proc.exitCode !== null || readFileSync(log, "utf8").includes("wx-bot running"), 5_000, name);
+    return { proc, log: readFileSync(log, "utf8") };
+  };
+  const cfg = config();
+  const first = await start(cfg, "first");
+  expect(first.log).toContain("wx-bot running");
+  const duplicate = await start(cfg, "duplicate");
+  expect(duplicate.log).toContain("state_dir is already in use");
+  expect(await duplicate.proc.exited).toBe(1);
+  const other = await start(config(), "other");
+  expect(other.log).toContain("wx-bot running");
+  for (const args of [["inbox", "count"], ["status"], ["health", "--liveness"]]) {
+    expect(Bun.spawnSync([process.execPath, MAIN, "--config", cfg, ...args]).exitCode).toBe(0);
+  }
+  first.proc.kill("SIGTERM");
+  expect(await first.proc.exited).toBe(0);
+  const restarted = await start(cfg, "restarted");
+  expect(restarted.log).toContain("wx-bot running");
+  restarted.proc.kill("SIGKILL");
+  await restarted.proc.exited;
+  const recovered = await start(cfg, "recovered");
+  expect(recovered.log).toContain("wx-bot running");
+}, 20_000);
