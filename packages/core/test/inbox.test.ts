@@ -111,6 +111,21 @@ test("requeueDead filters by binding", () => {
   expect(inbox.stats("a")).toEqual({ pending: 1, dead: 0 });
 });
 
+test("stats excludes completed and unrelated events, but counts leased and delayed ones", () => {
+  const { inbox, clock } = make();
+  expect(inbox.stats("a")).toEqual({ pending: 0, dead: 0 });
+  for (const id of ["a:done", "a:leased", "a:delayed", "a:dead", "b:pending", "b:dead"]) inbox.add(id[0]!, id, enc("{}"));
+  inbox.ack(["a"], ["a:done"]);
+  inbox.claim(["a"], 1, 60_000);
+  inbox.retry("a:delayed", "retry", clock.now() + 60_000);
+  inbox.dead("a:dead", "reject");
+  inbox.dead("b:dead", "reject");
+  expect(inbox.count(["a"])).toBe(0);
+  expect(inbox.stats("a")).toEqual({ pending: 2, dead: 1 });
+  expect(inbox.stats("b")).toEqual({ pending: 1, dead: 1 });
+  expect(inbox.stats("absent")).toEqual({ pending: 0, dead: 0 });
+});
+
 test("prune", () => {
   const { inbox, clock } = make();
   inbox.add("a", "a:old-pending", enc("{}"));
