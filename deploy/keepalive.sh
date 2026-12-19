@@ -75,7 +75,21 @@ if [ "$live_rc" -ne 0 ]; then
 		)
 		how="nohup wx-bot run (log: ${LOG})"
 	fi
-	sleep 15
+	if [ "${WXBOT_KEEPALIVE_FAST:-0}" = 1 ]; then
+		# Probe after 1, 3 and 7 seconds of sleep. Keep the original sleep
+		# budget and final checks if no early probe confirms every binding.
+		for delay in 1 2 4 8; do
+			sleep "$delay"
+			[ "$delay" -lt 8 ] || break
+			early="$("$WXBOT" health --grace 0 2>/dev/null)" || continue
+			# Older CLIs also exit 0 for "starting". Only grep exit 1
+			# (no non-ok lines) shortens the wait; errors fall back.
+			printf '%s\n' "$early" | LC_ALL=C grep -Eqv '^[a-z0-9_-]+: ok \(last poll [0-9hms]+ ago\)$'
+			[ "$?" -eq 1 ] && break
+		done
+	else
+		sleep 15
+	fi
 	if ! "$WXBOT" health --liveness >/dev/null 2>&1; then
 		echo "NEED_USER: wx-bot 启动失败（${how}）：$("$WXBOT" health 2>&1 | head -1)"
 		exit 1
