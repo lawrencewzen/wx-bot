@@ -100,6 +100,7 @@ wx-bot send --binding xiaox --to <wxid> --image ./a.jpg   # 还有 --file / --vi
 | 做什么 | 命令 |
 | --- | --- |
 | 看状态 | `wx-bot status` |
+| 只读排查开机启动条件 | `wx-bot doctor`（[结果说明](docs/agents/troubleshoot.md#启动前检查)） |
 | 查微信聊天记录 | `wx-bot chatlog [--since 24h] [--with wxid]` |
 | 排查收不到消息 | `wx-bot health --grace 0` |
 | 重放已放弃（dead）的消息 | `wx-bot inbox requeue [--binding B] [event_id...]` |
