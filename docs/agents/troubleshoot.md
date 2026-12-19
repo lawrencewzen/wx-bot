@@ -18,6 +18,7 @@
 | `the service has no proxy but this shell uses …` | 服务没带代理，连不上微信 | 按 [Muse 第 2 步](muse.md) 的命令把代理变量写进 `~/.config/wx-bot/env` |
 | `the service uses proxy A but this shell uses B` 或 `if its credentials changed` | 代理地址或密码换了 | 同上，重新写一遍 env 文件 |
 | `stalled` 或其他 `failing` | 卡住或网络问题 | 重启服务；仍不行把输出告诉用户 |
+| `saved login changed` | 已重新登录，运行中的轮询仍在使用旧会话 | 重启服务后再查，无需再次扫码。仅在两端都有可比较的登录时间时提示；重新登录后即使没有提示，也要重启服务 |
 
 重启服务：Muse 用 `sudo systemctl restart wx-bot`，Grok 用 `systemctl --user restart wx-bot`。断线期间发来的消息一般会在恢复后补收。
 
