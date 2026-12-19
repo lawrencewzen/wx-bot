@@ -21,6 +21,12 @@ export interface SendRequest {
   caption?: string;
 }
 
+export interface TypingRequest {
+  binding: string;
+  to: string;
+  on: boolean;
+}
+
 /** The scanned login user is the only wxid that may talk to a binding. */
 export function allowlist(loginUserId: string): Set<string> {
   return new Set(loginUserId ? [loginUserId] : []);
@@ -37,16 +43,25 @@ export function validateSend(fields: { binding?: string; to?: string; text?: str
 
 /** Check the allowlist and context token, then deliver. */
 export async function sendMessage(client: IlinkClient, allow: Set<string>, req: SendRequest): Promise<void> {
-  if (!allow.has(req.to)) {
-    throw new WxBotError("forbidden", `wxid ${req.to} is not in the allowlist for binding ${req.binding}`);
-  }
-  if (!client.contextTokens.get(req.to)) {
-    throw new WxBotError("no_context", `no context_token for ${req.to}: user must message the bot first`);
-  }
+  checkRecipient(client, allow, req);
   if (req.text !== undefined && req.text !== "") return client.sendText(req.to, req.text);
   if (!req.media) throw new WxBotError("bad_request", "one of text, image, file, video is required");
   if (req.media.data.length > MAX_MEDIA_BYTES) throw new WxBotError("too_large", "file too large (>100 MB)");
   const itemType =
     req.media.kind === "image" ? ItemType.Image : req.media.kind === "video" ? ItemType.Video : itemTypeFromName(req.media.fileName);
   await client.sendMedia(req.to, { data: req.media.data, fileName: req.media.fileName, itemType, caption: req.caption });
+}
+
+export async function setTyping(client: IlinkClient, allow: Set<string>, req: TypingRequest): Promise<void> {
+  checkRecipient(client, allow, req);
+  await client.sendTyping(req.to, req.on);
+}
+
+function checkRecipient(client: IlinkClient, allow: Set<string>, req: { binding: string; to: string }): void {
+  if (!allow.has(req.to)) {
+    throw new WxBotError("forbidden", `wxid ${req.to} is not in the allowlist for binding ${req.binding}`);
+  }
+  if (!client.contextTokens.get(req.to)) {
+    throw new WxBotError("no_context", `no context_token for ${req.to}: user must message the bot first`);
+  }
 }

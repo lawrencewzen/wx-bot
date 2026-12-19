@@ -52,6 +52,7 @@ const UPLOAD_TIMEOUT_MS = 5 * 60_000;
 const DOWNLOAD_ATTEMPT_TIMEOUT_MS = 90_000;
 const DOWNLOAD_MAX_ATTEMPTS = 3;
 const DOWNLOAD_RETRY_DELAYS_MS = [1_000, 3_000];
+const TYPING_TICKET_TTL_MS = 20 * 60 * 60_000;
 /** Added to the getupdates hold. Matches the official plugin's client-side margin. */
 export const POLL_TIMEOUT_SLACK_MS = 10_000;
 /**
@@ -73,6 +74,7 @@ export class IlinkClient {
   private readonly timeoutMs: number;
   private readonly pollSlackMs: number;
   private readonly downloadRetryDelaysMs: number[];
+  private readonly typingTickets = new Map<string, { ticket: string; expiresAt: number }>();
   private readonly canSend?: () => boolean;
   /** Latest context_token per wxid; required to reply. */
   readonly contextTokens = new Map<string, string>();
@@ -96,6 +98,39 @@ export class IlinkClient {
 
   tokens(): Record<string, string> {
     return Object.fromEntries(this.contextTokens);
+  }
+
+  async getTypingTicket(wxid: string): Promise<string> {
+    const cached = this.typingTickets.get(wxid);
+    if (cached && cached.expiresAt > Date.now()) return cached.ticket;
+
+    const path = "/ilink/bot/getconfig";
+    const resp = await this.post<{ typing_ticket?: string }>(path, {
+      ilink_user_id: wxid,
+      context_token: this.contextTokens.get(wxid),
+      base_info: BASE_INFO,
+    });
+    const ticket = resp.typing_ticket;
+    if (typeof ticket !== "string" || !ticket.trim()) {
+      throw new WxBotError("upstream", `${path}: response missing typing_ticket`);
+    }
+    this.typingTickets.set(wxid, { ticket, expiresAt: Date.now() + TYPING_TICKET_TTL_MS });
+    return ticket;
+  }
+
+  async sendTyping(wxid: string, on: boolean): Promise<void> {
+    const ticket = await this.getTypingTicket(wxid);
+    try {
+      await this.post("/ilink/bot/sendtyping", {
+        ilink_user_id: wxid,
+        typing_ticket: ticket,
+        status: on ? 1 : 2,
+        base_info: BASE_INFO,
+      });
+    } catch (err) {
+      if (this.typingTickets.get(wxid)?.ticket === ticket) this.typingTickets.delete(wxid);
+      throw err;
+    }
   }
 
   /**
@@ -376,7 +411,7 @@ export class IlinkClient {
     if (ret === ERR_CODE_EXPIRED || errcode === ERR_CODE_EXPIRED) {
       throw new WxBotError("expired", `${path}: ilink session expired (errcode -14)`);
     }
-    if (path === "/ilink/bot/sendmessage") {
+    if (path === "/ilink/bot/sendmessage" || path === "/ilink/bot/getconfig" || path === "/ilink/bot/sendtyping") {
       if (ret !== 0) throw new WxBotError("upstream", `${path}: ret=${ret}`);
       if (errcode !== 0) throw new WxBotError("upstream", `${path}: errcode=${errcode}`);
     }

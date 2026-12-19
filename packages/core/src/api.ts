@@ -3,13 +3,14 @@
 
 import { errorStatus, WxBotError } from "./errors.ts";
 import { PULL_LIMITS, pullResponseBody, pullScope, type Inbox, type QueuedEvent } from "./inbox.ts";
-import { validateSend, type MediaKind, type OutgoingMedia, type SendRequest } from "./send.ts";
+import { validateSend, type MediaKind, type OutgoingMedia, type SendRequest, type TypingRequest } from "./send.ts";
 import { MAX_MEDIA_BYTES } from "./types.ts";
 
 export interface ApiOptions {
   /** When non-empty, /v1/* requires Authorization: Bearer <token>. */
   token?: string;
   send(req: SendRequest): Promise<void>;
+  typing?(req: TypingRequest): Promise<void>;
   status(): unknown | Promise<unknown>;
   inbox?: Inbox;
   pullBindings?: string[];
@@ -90,21 +91,24 @@ export function createApiHandler(o: ApiOptions): (req: Request) => Promise<Respo
         if (req.method !== "GET") return new Response("method not allowed\n", { status: 405 });
         return new Response("ok\n", { headers: { "Content-Type": "text/plain; charset=utf-8" } });
       }
-      if (!["/v1/send", "/v1/status", "/v1/events", "/v1/events/ack"].includes(url.pathname)) {
-        return new Response("404 page not found\n", { status: 404 });
-      }
       const expected: Record<string, string> = {
         "/v1/send": "POST",
+        "/v1/typing": "POST",
         "/v1/status": "GET",
         "/v1/events": "GET",
         "/v1/events/ack": "POST",
       };
+      if (!expected[url.pathname]) return new Response("404 page not found\n", { status: 404 });
       if (req.method !== expected[url.pathname]) return new Response("method not allowed\n", { status: 405 });
       if (!authorized(req)) return json(401, { error: "unauthorized" });
 
       switch (route) {
         case "POST /v1/send":
           await o.send(await parseSend(req, o));
+          return json(200, { ok: true });
+        case "POST /v1/typing":
+          if (!o.typing) return json(404, { error: "typing not configured" });
+          await o.typing(await parseTyping(req));
           return json(200, { ok: true });
         case "GET /v1/status":
           return json(200, { bindings: await o.status() });
@@ -145,6 +149,19 @@ export function createApiHandler(o: ApiOptions): (req: Request) => Promise<Respo
       return fail(err);
     }
   };
+}
+
+async function parseTyping(req: Request): Promise<TypingRequest> {
+  let body: Partial<TypingRequest> | null;
+  try {
+    body = await req.json();
+  } catch (err) {
+    throw new WxBotError("bad_request", `invalid json: ${(err as Error).message}`);
+  }
+  if (typeof body?.binding !== "string" || !body.binding.trim()) throw new WxBotError("bad_request", "binding is required");
+  if (typeof body.to !== "string" || !body.to.trim()) throw new WxBotError("bad_request", "to (wxid) is required");
+  if (typeof body.on !== "boolean") throw new WxBotError("bad_request", "on must be a boolean");
+  return { binding: body.binding, to: body.to, on: body.on };
 }
 
 async function parseSend(req: Request, o: ApiOptions): Promise<SendRequest> {

@@ -28,6 +28,7 @@
 
 2. **创建 routine**：触发方式选 **webhook**，名称如「微信消息」。指令里写明：
    - 收到的 JSON 中 `text` 是文字，`voice_text` 是语音转写，`media[].path` 是本机文件绝对路径，`from_wxid` 是发送者，`binding` 是绑定名。
+   - 长任务可按需使用 [「正在输入」提示](../../AGENTS.md#可选的正在输入提示)，失败直接忽略，照常回复。
    - 回复用 `~/.local/bin/wx-bot send --binding <binding> --to <from_wxid> --text - <<'EOF'`，下一行起是回复内容，最后一行 `EOF`；图片、文件、视频用 `--image` / `--file` / `--video`。
    - 微信只显示纯文本，回复里不要用 Markdown。
    - `wx-bot send` 报 `-14` 或 `no context_token` 时，在 Grok Bot 聊天里告诉用户需要重新扫码登录。

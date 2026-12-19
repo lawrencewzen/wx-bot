@@ -13,6 +13,7 @@
 | 媒体 | `media_dir` 下的本地文件，`media[].path` 是绝对路径 | R2，`media[].path` 是对象 key，用 `GET /b/<binding>/media/<key>` 下载 |
 | 接口位置 | 只监听本机 `127.0.0.1` | 公网 HTTPS，**所有接口都要 `Authorization: Bearer <API_TOKEN>`** |
 | 回复 | `wx-bot send` 或 `POST /v1/send` | `POST /b/<binding>/v1/send`（JSON 或 multipart 上传文件，不支持本地路径），或 RPC |
+| 正在输入（可选） | `wx-bot typing` 或 `POST /v1/typing` | `POST /b/<binding>/v1/typing` 或 RPC `wx.typing({ to, on })` |
 | 配置 | `config.json` | `PUT /b/<binding>/config` |
 
 ## 部署

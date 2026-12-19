@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createApiHandler } from "../src/api.ts";
 import { WxBotError } from "../src/errors.ts";
 import { Inbox } from "../src/inbox.ts";
-import type { SendRequest } from "../src/send.ts";
+import type { SendRequest, TypingRequest } from "../src/send.ts";
 import { memorySql } from "./helpers.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -30,6 +30,29 @@ test("auth, healthz, routing", async () => {
   expect(await (await a.call("GET", "/v1/status")).json()).toEqual({ bindings: [{ name: "p" }] });
   expect((await a.call("GET", "/v1/send")).status).toBe(405);
   expect((await a.call("GET", "/nope")).status).toBe(404);
+});
+
+test("typing authenticates, validates boolean on/off and maps errors without sending a message", async () => {
+  const changes: TypingRequest[] = [];
+  const a = api({ typing: async (r) => void changes.push(r) });
+  const path = "/v1/typing";
+  const req = { binding: "b", to: "w", on: true };
+  expect((await a.call("GET", path)).status).toBe(405);
+  expect((await a.call("POST", path, JSON.stringify(req), { Authorization: "wrong" })).status).toBe(401);
+  expect((await a.call("POST", path, "{")).status).toBe(400);
+  const invalid = [null, {}, { ...req, binding: "" }, { ...req, to: 1 }, { ...req, on: undefined },
+    { ...req, on: "false" }, { ...req, on: 0 }];
+  for (const body of invalid) {
+    expect((await a.call("POST", path, JSON.stringify(body))).status).toBe(400);
+  }
+  for (const on of [true, false]) {
+    const res = await a.call("POST", path, JSON.stringify({ ...req, on }));
+    expect([res.status, await res.json()]).toEqual([200, { ok: true }]);
+  }
+  expect(changes).toEqual([req, { ...req, on: false }]);
+  expect(a.sent).toEqual([]);
+  const denied = api({ typing: async () => { throw new WxBotError("no_context", "no token"); } });
+  expect((await denied.call("POST", path, JSON.stringify(req))).status).toBe(409);
 });
 
 test("send json, validation and error mapping", async () => {
