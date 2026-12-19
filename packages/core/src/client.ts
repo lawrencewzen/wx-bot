@@ -2,6 +2,7 @@ import { aesEcbPaddedSize, bytes, parseAesKey, portableCrypto, randomBytes, toBa
 import { WxBotError } from "./errors.ts";
 import { appHeaders } from "./headers.ts";
 import { parseIlinkJson } from "./json.ts";
+import { readMediaBody } from "./media-body.ts";
 import { baseName, splitText } from "./text.ts";
 import {
   BASE_INFO,
@@ -238,14 +239,9 @@ export class IlinkClient {
         break;
       }
 
-      const len = Number(resp.headers.get("content-length") ?? "0");
-      if (len > MAX_MEDIA_BYTES) {
-        await resp.body?.cancel();
-        throw withAttemptCount(new WxBotError("too_large", "media too large (>100 MB)"), attempt);
-      }
-      let encrypted: Uint8Array;
+      let encrypted: Uint8Array | null;
       try {
-        encrypted = new Uint8Array(await resp.arrayBuffer());
+        encrypted = await readMediaBody(resp, MAX_MEDIA_BYTES);
       } catch (err) {
         lastErr = err as Error;
         if (attempt < DOWNLOAD_MAX_ATTEMPTS) {
@@ -254,7 +250,7 @@ export class IlinkClient {
         }
         break;
       }
-      if (encrypted.length > MAX_MEDIA_BYTES) {
+      if (encrypted === null) {
         throw withAttemptCount(new WxBotError("too_large", "media too large (>100 MB)"), attempt);
       }
       // Decrypt after a successful download; do not retry crypto failures.

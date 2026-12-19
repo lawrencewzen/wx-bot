@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { IlinkClient, type FetchLike } from "../src/client.ts";
 import { encryptAes128Ecb, toHex } from "../src/crypto.ts";
 import { buildEvent, type MediaSink } from "../src/events.ts";
-import { ItemType, type IncomingMessage, type Session } from "../src/types.ts";
+import { readMediaBody } from "../src/media-body.ts";
+import { ItemType, MAX_MEDIA_BYTES, type IncomingMessage, type Session } from "../src/types.ts";
 import { scriptedFetch } from "./helpers.ts";
 
 const session: Session = {
@@ -89,4 +90,53 @@ test("HTTP 404 is not retried", async () => {
   expect(calls.length).toBe(1);
   expect(ev.media).toEqual([]);
   expect(ev.media_errors).toEqual(["image: cdn download: status 404 (1 attempt)"]);
+});
+
+test("download stops on the first chunk past the limit, even with no or low Content-Length", async () => {
+  for (const declared of [undefined, "2"]) {
+    let pulls = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (++pulls > 2) return controller.error(new Error("read past limit"));
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+      },
+      cancel() {
+        cancelled = true;
+        throw new Error("cancel failed");
+      },
+    }, { highWaterMark: 0 });
+    const resp = new Response(body, { headers: declared ? { "content-length": declared } : {} });
+    expect(await readMediaBody(resp, 5)).toBeNull();
+    expect(pulls).toBe(2);
+    expect(cancelled).toBe(true);
+    expect(resp.body!.locked).toBe(false);
+  }
+});
+
+test("a chunked download at the limit preserves the exact bytes", async () => {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1, 2, 3]));
+      controller.enqueue(new Uint8Array([4, 5]));
+      controller.close();
+    },
+  });
+  expect(await readMediaBody(new Response(body), 5)).toEqual(new Uint8Array([1, 2, 3, 4, 5]));
+});
+
+test("a body read failure retries but an oversized response terminates the download", async () => {
+  const key = crypto.getRandomValues(new Uint8Array(16));
+  const { fetch, calls } = scriptedFetch([
+    () => new Response(new ReadableStream({ start(c) { c.error(new Error("read failed")); } })),
+    () => new Response("ignored", { headers: { "content-length": String(MAX_MEDIA_BYTES + 1) } }),
+  ]);
+  const msg = imageMsg("https://cdn.test/img", key);
+  msg.item_list!.push({ type: ItemType.Text, text_item: { text: "caption" } });
+  const sink = memSink();
+  const ev = await buildEvent("xiaox", msg, clientWithFetch(fetch), sink);
+  expect(calls.length).toBe(2);
+  expect(ev.text).toBe("caption");
+  expect(ev.media_errors).toEqual(["image: media too large (>100 MB) (2 attempts)"]);
+  expect(sink.files.size).toBe(0);
 });
