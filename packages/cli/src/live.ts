@@ -17,6 +17,21 @@ export interface LiveBinding {
   allow: Set<string>;
 }
 
+/** Compare only in memory. A replacement must be opened anew, never adopted
+ * by a client carrying the previous login's allowlist and context tokens. */
+function sendGuard(store: Store, { bot_token, base_url, ilink_bot_id, ilink_user_id, created_at }: SavedSession) {
+  return () => {
+    try {
+      const saved = store.loadSession();
+      return !store.isExpired() && saved.created_at === created_at &&
+        saved.ilink_user_id === ilink_user_id && saved.ilink_bot_id === ilink_bot_id &&
+        saved.base_url === base_url && saved.bot_token === bot_token;
+    } catch {
+      return false;
+    }
+  };
+}
+
 export function openLive(cfg: Config, name: string): LiveBinding {
   const b = findBinding(cfg, name);
   if (!b) throw new WxBotError("not_found", `unknown binding "${name}"`);
@@ -28,7 +43,7 @@ export function openLive(cfg: Config, name: string): LiveBinding {
   } catch (err) {
     throw new WxBotError("expired", `binding ${name}: ${(err as Error).message} (run \`wx-bot login ${name}\`)`);
   }
-  const client = new IlinkClient(session, { crypto: nodeCrypto });
+  const client = new IlinkClient(session, { crypto: nodeCrypto, canSend: sendGuard(store, session) });
   client.loadTokens(store.loadTokensSync());
   return { name, config: b, store, session, client, allow: allowlist(session.ilink_user_id) };
 }

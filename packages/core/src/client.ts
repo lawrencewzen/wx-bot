@@ -35,6 +35,8 @@ export interface ClientOptions {
    * The server may answer right as the hold ends; this keeps that response.
    */
   pollSlackMs?: number;
+  /** Synchronously recheck the sending session before each outbound message or upload request. */
+  canSend?: () => boolean;
 }
 
 export interface MediaToSend {
@@ -71,6 +73,7 @@ export class IlinkClient {
   private readonly timeoutMs: number;
   private readonly pollSlackMs: number;
   private readonly downloadRetryDelaysMs: number[];
+  private readonly canSend?: () => boolean;
   /** Latest context_token per wxid; required to reply. */
   readonly contextTokens = new Map<string, string>();
 
@@ -84,6 +87,7 @@ export class IlinkClient {
     this.timeoutMs = opts.timeoutMs ?? 15_000;
     this.pollSlackMs = nonNegative(opts.pollSlackMs, POLL_TIMEOUT_SLACK_MS);
     this.downloadRetryDelaysMs = opts.downloadRetryDelaysMs ?? DOWNLOAD_RETRY_DELAYS_MS;
+    this.canSend = opts.canSend;
   }
 
   loadTokens(tokens: Record<string, string>): void {
@@ -301,12 +305,19 @@ export class IlinkClient {
     return { downloadParam, aesKeyHex, cipherSize };
   }
 
+  private checkSendSession(): void {
+    if (this.canSend && this.canSend() !== true) {
+      throw new WxBotError("expired", "saved login changed, expired or unavailable; check the login and restart the service");
+    }
+  }
+
   /** POST ciphertext to the CDN; returns the x-encrypted-param download param. */
   private async uploadBytes(url: string, data: Uint8Array): Promise<string> {
     let lastErr: Error = new Error("cdn upload failed");
     // Space the existing three CDN attempts; never retry sendmessage here.
     for (const delay of [0, 1_000, 3_000]) {
       if (delay) await sleep(delay);
+      this.checkSendSession(); // Outside the transport retry handler.
       let resp: Response;
       try {
         resp = await this.fetch(url, {
@@ -339,6 +350,7 @@ export class IlinkClient {
   }
 
   private async post<T = Record<string, unknown>>(path: string, body: unknown): Promise<T> {
+    this.checkSendSession();
     let resp: Response;
     try {
       resp = await this.fetch(this.baseUrl + path, {

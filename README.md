@@ -120,6 +120,7 @@ v0.4.0 之前的版本，重跑一遍 `install.sh` 即可升级。也可以直�
 | 好友发的消息收不到 | 预期行为，wx-bot 只能本人使用 |
 | `send` 报 `no context_token` | 对方还没给 ClawBot 发过消息，先发一条 |
 | 日志出现 `-14` / `expired` | 登录过期，重新 `wx-bot login <binding>` |
+| 发送提示 `saved login changed, expired or unavailable` | 用 `wx-bot status` 核对登录状态。刚重新扫码后应重启服务；已发出的分段或附件无法撤回，请先核对收件情况，不要直接重发 |
 | 只能走代理出网 | 把 `https_proxy` 写进 `~/.config/wx-bot/env`，重启服务 |
 | `status` 里有 `dead` 消息 | 被 Agent 拒绝（400/413/422；响应体含 rate limit 的 400 会按 1/2/5/10 分钟重投，不记 dead）或超过 7 天，看日志 |
 | 二维码要发给别人扫 | `wx-bot login <binding> --qr-png ./qr.png` |
