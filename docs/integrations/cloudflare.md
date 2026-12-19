@@ -59,6 +59,15 @@ curl -H "$H" $W/b/muse/v1/status
 
 只能本人使用：只处理扫码登录的那个微信号发给 ClawBot 的消息，回复也只能发给它。PUT `/config` 里若仍带 `allow_wxids` / `forward_unallowed`，这两个字段会被忽略。
 
+### 查看闹钟是否运行
+
+已鉴权的 `GET /b/<binding>/v1/status` 和同一 Worker 内的 `status()` 都提供 `alarm` 状态。两个字段都是 Unix 毫秒时间戳：
+
+- `running_since_ms`：当前闹钟处理开始的时间；没有正在执行的处理时为 `null`。
+- `scheduled_at_ms`：[Cloudflare 记录的下次触发时间](https://developers.cloudflare.com/durable-objects/api/alarms/#getalarm)；处理期间尚未安排下一次时为 `null`，不代表轮询中断。
+
+若已登录、未过期的绑定反复显示两项均为 `null`，可查看该对象的闹钟执行记录。单次查询可能正处于交接间隙。查询不会触发或重新安排闹钟；闹钟也可能只是在处理扫码或投递，不能证明微信已连通。
+
 ### 从命令行版迁移登录状态
 
 不想重新扫码时，可以把命令行版 `state_dir/<binding>/` 下的会话导入：
