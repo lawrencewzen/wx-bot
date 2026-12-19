@@ -4,16 +4,21 @@ import { formatDuration, parseDuration } from "../duration.ts";
 import { FlagError, parseFlags } from "../flags.ts";
 import { mkdir0700 } from "../fsutil.ts";
 import { openInbox } from "../sqlite.ts";
+import { judge } from "./health.ts";
+import { statusOf } from "./status.ts";
 
 const USAGE = `usage:
   wx-bot inbox count [--binding B]
+  wx-bot inbox check --binding B
   wx-bot inbox pull  [--binding B] [--limit N] [--lease 5m] [--wait 0s]
   wx-bot inbox ack   <event_id>...
   wx-bot inbox requeue [--binding B] [event_id...]
 
-count/pull/ack only serve bindings with "delivery": "pull".
+count/check/pull/ack only serve bindings with "delivery": "pull".
 requeue works for webhook and pull bindings.
 count   prints how many events are ready (does not claim; safe for dry runs).
+check   like count for one binding; if empty and the poller is stopped or stalled,
+        prints the liveness hint and exits 3. Does not claim or restart anything.
 pull    claims events and prints {"events": [...]}; unacked events return after the lease.
 ack     marks events handled and prints {"acked": N}.
 requeue puts dead events back on the queue and prints {"requeued": N}.
@@ -49,10 +54,11 @@ export async function cmdInbox(configPath: string, args: string[]): Promise<numb
 
   const cfg = await loadConfig(configPath).catch((e: Error) => e);
   if (cfg instanceof Error) return console.error(`wx-bot: ${cfg.message}`), 1;
-  if (sub !== "count" && sub !== "pull" && sub !== "ack" && sub !== "requeue") {
+  if (sub !== "count" && sub !== "check" && sub !== "pull" && sub !== "ack" && sub !== "requeue") {
     console.error(`wx-bot inbox: unknown subcommand "${sub}"`);
     return process.stderr.write(USAGE), 2;
   }
+  if (sub === "check" && (!v.binding || parsed.rest.length)) return process.stderr.write(USAGE), 2;
   let scope: string[];
   if (sub === "requeue") {
     if (v.binding && !findBinding(cfg, v.binding)) return console.error(`wx-bot inbox: unknown binding "${v.binding}"`), 1;
@@ -74,8 +80,18 @@ export async function cmdInbox(configPath: string, args: string[]): Promise<numb
   try {
     switch (sub) {
       case "count":
-        console.log(box.count(scope));
+      case "check": {
+        const count = box.count(scope);
+        if (sub === "check" && count === 0) {
+          // pullScope validated the binding. Ready events (including alerts)
+          // take priority over the poller's liveness, just like the Muse hook.
+          const st = statusOf(cfg, findBinding(cfg, v.binding)!);
+          const health = judge(st, 0, "", true);
+          if (!health.ok) return console.log(health.line), 3;
+        }
+        console.log(count);
         return 0;
+      }
       case "pull": {
         if (v.limit < 1 || v.limit > PULL_LIMITS.maxLimit) return console.error(`wx-bot inbox: --limit must be 1..${PULL_LIMITS.maxLimit}`), 2;
         if (leaseMs < 1000 || leaseMs > PULL_LIMITS.maxLeaseMs) return console.error(`wx-bot inbox: --lease must be 1s..${formatDuration(PULL_LIMITS.maxLeaseMs)}`), 2;
