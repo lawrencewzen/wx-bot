@@ -105,12 +105,11 @@ export class IlinkClient {
     if (cached && cached.expiresAt > Date.now()) return cached.ticket;
 
     const path = "/ilink/bot/getconfig";
-    const resp = await this.post<{ ret?: number; typing_ticket?: string }>(path, {
+    const resp = await this.post<{ typing_ticket?: string }>(path, {
       ilink_user_id: wxid,
       context_token: this.contextTokens.get(wxid),
+      base_info: BASE_INFO,
     });
-    const ret = Number(resp.ret ?? 0);
-    if (ret !== 0) throw new WxBotError("upstream", `${path}: ret=${ret}`);
     const ticket = resp.typing_ticket;
     if (typeof ticket !== "string" || !ticket.trim()) {
       throw new WxBotError("upstream", `${path}: response missing typing_ticket`);
@@ -121,16 +120,16 @@ export class IlinkClient {
 
   async sendTyping(wxid: string, on: boolean): Promise<void> {
     const ticket = await this.getTypingTicket(wxid);
-    const path = "/ilink/bot/sendtyping";
-    const resp = await this.post<{ ret?: number }>(path, {
-      ilink_user_id: wxid,
-      typing_ticket: ticket,
-      status: on ? 1 : 2,
-    });
-    const ret = Number(resp.ret ?? 0);
-    if (ret !== 0) {
+    try {
+      await this.post("/ilink/bot/sendtyping", {
+        ilink_user_id: wxid,
+        typing_ticket: ticket,
+        status: on ? 1 : 2,
+        base_info: BASE_INFO,
+      });
+    } catch (err) {
       if (this.typingTickets.get(wxid)?.ticket === ticket) this.typingTickets.delete(wxid);
-      throw new WxBotError("upstream", `${path}: ret=${ret}`);
+      throw err;
     }
   }
 
@@ -412,7 +411,7 @@ export class IlinkClient {
     if (ret === ERR_CODE_EXPIRED || errcode === ERR_CODE_EXPIRED) {
       throw new WxBotError("expired", `${path}: ilink session expired (errcode -14)`);
     }
-    if (path === "/ilink/bot/sendmessage") {
+    if (path === "/ilink/bot/sendmessage" || path === "/ilink/bot/getconfig" || path === "/ilink/bot/sendtyping") {
       if (ret !== 0) throw new WxBotError("upstream", `${path}: ret=${ret}`);
       if (errcode !== 0) throw new WxBotError("upstream", `${path}: errcode=${errcode}`);
     }

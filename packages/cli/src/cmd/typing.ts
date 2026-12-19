@@ -2,6 +2,7 @@ import { setTyping } from "@wx-bot/core";
 import { loadConfig } from "../config.ts";
 import { FlagError, parseFlags, usageLines } from "../flags.ts";
 import { openLive } from "../live.ts";
+import { tryLocalPost } from "../local-api.ts";
 
 const SPEC = {
   binding: { type: "string", usage: "binding name", default: "" },
@@ -26,8 +27,15 @@ export async function cmdTyping(configPath: string, args: string[]): Promise<num
   }
 
   try {
-    const lb = openLive(await loadConfig(configPath), binding);
-    await setTyping(lb.client, lb.allow, { binding, to, on: mode === "on" });
+    const cfg = await loadConfig(configPath);
+    const req = { binding, to, on: mode === "on" };
+    // Allow for the health probe and two 15s iLink calls on a cold cache.
+    const local = await tryLocalPost(cfg, "typing", req, AbortSignal.timeout(35_000));
+    if (local.error) return console.error(`wx-bot typing: ${local.error}`), 1;
+    if (!local.reached) {
+      const lb = openLive(cfg, binding);
+      await setTyping(lb.client, lb.allow, req);
+    }
   } catch (err) {
     return console.error(`wx-bot typing: ${(err as Error).message}`), 1;
   }

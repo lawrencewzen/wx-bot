@@ -9,6 +9,7 @@ import {
   PollAlerts,
   Poller,
   sendMessage,
+  setTyping,
   type AlertInfo,
   type Inbox,
   type SendRequest,
@@ -87,8 +88,9 @@ async function runOwned(cfg: Config): Promise<number> {
   const live = new Map<string, LiveBinding>();
   // Acquire the listener before workers can overwrite a running poller's
   // health file, claim webhooks or prune shared state.
+  const forBinding = (name: string) => live.get(name) ?? openLive(cfg, name);
   const send = async (req: SendRequest) => {
-    const lb = live.get(req.binding) ?? openLive(cfg, req.binding);
+    const lb = forBinding(req.binding);
     await sendMessage(lb.client, lb.allow, req);
     recordOutbound(cfg, req, "agent");
   };
@@ -96,6 +98,10 @@ async function runOwned(cfg: Config): Promise<number> {
   const handler = createApiHandler({
     token: cfg.local_api.token,
     send,
+    typing: (req) => {
+      const lb = forBinding(req.binding);
+      return setTyping(lb.client, lb.allow, req);
+    },
     status: () => statusAll(cfg, box),
     inbox: box,
     pullBindings: cfg.bindings.filter((b) => b.delivery === "pull").map((b) => b.name),

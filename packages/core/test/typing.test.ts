@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { IlinkClient, allowlist, setTyping } from "../src/index.ts";
+import { BASE_INFO, IlinkClient, allowlist, setTyping } from "../src/index.ts";
 import { serve } from "./helpers.ts";
 
 const stops: (() => void)[] = [];
@@ -28,9 +28,9 @@ test("typing on and off use the same cached ticket and authenticated POSTs", asy
   await setTyping(client, allow, { binding: "b", to: "owner", on: false });
 
   expect(calls.map(({ path, body }) => ({ path, body }))).toEqual([
-    { path: GET_CONFIG, body: { ilink_user_id: "owner", context_token: "test-context" } },
-    { path: SEND_TYPING, body: { ilink_user_id: "owner", typing_ticket: "test-ticket", status: 1 } },
-    { path: SEND_TYPING, body: { ilink_user_id: "owner", typing_ticket: "test-ticket", status: 2 } },
+    { path: GET_CONFIG, body: { base_info: BASE_INFO, ilink_user_id: "owner", context_token: "test-context" } },
+    { path: SEND_TYPING, body: { base_info: BASE_INFO, ilink_user_id: "owner", typing_ticket: "test-ticket", status: 1 } },
+    { path: SEND_TYPING, body: { base_info: BASE_INFO, ilink_user_id: "owner", typing_ticket: "test-ticket", status: 2 } },
   ]);
   for (const { method, headers } of calls) {
     expect(method).toBe("POST");
@@ -59,23 +59,29 @@ test("typing tickets are cached per wxid and refreshed after 20 hours", async ()
     clock.mockRestore();
   }
   expect(calls.map(({ body }) => body)).toEqual([
-    { ilink_user_id: "owner" },
-    { ilink_user_id: "other" },
-    { ilink_user_id: "owner" },
+    { base_info: BASE_INFO, ilink_user_id: "owner" },
+    { base_info: BASE_INFO, ilink_user_id: "other" },
+    { base_info: BASE_INFO, ilink_user_id: "owner" },
   ]);
 });
 
-test("sendtyping rejection clears the ticket so a retry can fetch a new one", async () => {
+test.each(["ret", "errcode"])("sendtyping rejects nonzero %s and clears the cached ticket", async (field) => {
   let count = 0;
   const { client, calls } = fake((path) => {
     if (path === GET_CONFIG) return { typing_ticket: `test-ticket-${++count}` };
-    return { ret: count === 1 ? 7 : 0 };
+    return { ret: 0, [field]: count === 1 ? 7 : 0 };
   });
 
-  await expect(client.sendTyping("owner", true)).rejects.toMatchObject({ kind: "upstream", message: `${SEND_TYPING}: ret=7` });
+  await expect(client.sendTyping("owner", true)).rejects.toMatchObject({ kind: "upstream", message: `${SEND_TYPING}: ${field}=7` });
   await client.sendTyping("owner", true);
   expect(calls.map(({ path }) => path)).toEqual([GET_CONFIG, SEND_TYPING, GET_CONFIG, SEND_TYPING]);
-  expect(calls[3]?.body).toEqual({ ilink_user_id: "owner", typing_ticket: "test-ticket-2", status: 1 });
+  expect(calls[3]?.body).toEqual({ base_info: BASE_INFO, ilink_user_id: "owner", typing_ticket: "test-ticket-2", status: 1 });
+});
+
+test("getconfig rejects nonzero errcode even with a ticket", async () => {
+  const { client, calls } = fake(() => ({ ret: 0, errcode: 7, typing_ticket: "invalid" }));
+  await expect(client.sendTyping("owner", true)).rejects.toMatchObject({ kind: "upstream", message: `${GET_CONFIG}: errcode=7` });
+  expect(calls.map(({ path }) => path)).toEqual([GET_CONFIG]);
 });
 
 test("getconfig without a ticket fails before sendtyping", async () => {

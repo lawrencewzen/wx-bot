@@ -2,9 +2,10 @@ import { MAX_MEDIA_BYTES, sendMessage, validateSend, WxBotError, type MediaKind,
 import { readFileSync, statSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { recordOutbound } from "../chatlog.ts";
-import { loadConfig, type Config } from "../config.ts";
+import { loadConfig } from "../config.ts";
 import { FlagError, parseFlags, usageLines } from "../flags.ts";
 import { openLive } from "../live.ts";
+import { tryLocalPost } from "../local-api.ts";
 
 const SPEC = {
   binding: { type: "string", usage: "binding name", default: "" },
@@ -70,7 +71,9 @@ export async function cmdSend(configPath: string, args: string[]): Promise<numbe
   // Send directly only when `wx-bot run` is not serving the local API. Once
   // the API has the request its answer is final: falling back could send the
   // message twice and would hide the real error.
-  const local = await tryLocalSend(cfg, v, signal);
+  const body: Record<string, string> = { binding: v.binding, to: v.to };
+  for (const k of ["text", "image", "file", "video", "caption"] as const) if (v[k]) body[k] = v[k];
+  const local = await tryLocalPost(cfg, "send", body, signal);
   if (local.reached) {
     if (local.error) return console.error(`wx-bot send: ${local.error}`), 1;
     return console.log("sent"), 0;
@@ -91,54 +94,4 @@ export async function cmdSend(configPath: string, args: string[]): Promise<numbe
   recordOutbound(cfg, req, "agent");
   console.log("sent");
   return 0;
-}
-
-async function tryLocalSend(
-  cfg: Config,
-  v: Record<string, string>,
-  signal: AbortSignal,
-): Promise<{ reached: boolean; error?: string }> {
-  const base = `http://${cfg.local_api.listen}`;
-  try {
-    const h = await fetch(`${base}/healthz`, { signal: AbortSignal.timeout(3000) });
-    await h.body?.cancel();
-    if (h.status !== 200) return { reached: false };
-  } catch {
-    return { reached: false };
-  }
-  const body: Record<string, string> = { binding: v.binding!, to: v.to! };
-  for (const k of ["text", "image", "file", "video", "caption"]) if (v[k]) body[k] = v[k]!;
-  let resp: Response;
-  try {
-    resp = await fetch(`${base}/v1/send`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(cfg.local_api.token ? { Authorization: `Bearer ${cfg.local_api.token}` } : {}),
-      },
-      body: JSON.stringify(body),
-      signal,
-    });
-  } catch (err) {
-    // The request may have been sent; do not retry directly.
-    return { reached: true, error: `local api send (outcome unknown, not retried): ${(err as Error).message}` };
-  }
-  // Only HTTP 200 confirms a completed /v1/send (docs/protocol.md).
-  // Discarding that response must not delay or overturn the confirmation.
-  if (resp.status < 300) {
-    void resp.body?.cancel().catch(() => undefined);
-    if (resp.status === 200) return { reached: true };
-    return { reached: true, error: `local api send (outcome unknown, not retried): HTTP ${resp.status}` };
-  }
-  let raw: string;
-  try {
-    raw = await resp.text();
-  } catch {
-    return { reached: true, error: `local api send: HTTP ${resp.status} (response body unavailable, not retried)` };
-  }
-  try {
-    const e = JSON.parse(raw) as { error?: string };
-    if (e.error) return { reached: true, error: `${e.error} (HTTP ${resp.status})` };
-  } catch {}
-  return { reached: true, error: `local api send: ${resp.status}: ${raw.trim()}` };
 }
