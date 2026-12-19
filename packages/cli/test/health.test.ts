@@ -44,6 +44,36 @@ test("HealthWriter tracks failures, recovery and heartbeat throttling", () => {
   expect(pollStatus(readHealth(path), now, alive).state).toBe("not_running");
 });
 
+test("a clock rollback does not suppress healthy heartbeats or extend a failure's grace", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "wxh-")), "health.json");
+  let now = Date.parse("2026-10-10T12:00:00Z");
+  const w = new HealthWriter(path, () => now);
+  const poll = () => pollStatus(readHealth(path), now, () => true);
+  try {
+    w.update({ ok: true });
+    now -= 3_600_000;
+    w.update({ ok: true });
+    expect(poll().for_ms).toBe(0);
+    now += 301_000;
+    expect(poll().state).toBe("stalled");
+
+    const fail = { ok: false, error: "offline" } as const;
+    w.update(fail);
+    now += 90_000;
+    w.update(fail);
+    now -= 3_600_000;
+    w.update(fail);
+    expect(poll().for_ms).toBe(90_000);
+    now += 30_000;
+    w.update(fail);
+    expect(judge(st(poll()), 120_000, "").ok).toBe(false);
+    w.update({ ok: true });
+    expect(poll().state).toBe("ok");
+  } finally {
+    w.close();
+  }
+});
+
 test("proxyFromEnv strips credentials", () => {
   expect(proxyFromEnv({ https_proxy: "http://user:pass@hatch-egress-proxy:3128" })).toBe("http://hatch-egress-proxy:3128");
   expect(proxyFromEnv({ HTTPS_PROXY: "http://p:8080/" })).toBe("http://p:8080");

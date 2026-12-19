@@ -22,6 +22,23 @@ test("PollAlerts: one alert per incident after the grace period, then recovered"
   expect(a.update({ ok: true })).toBeNull();
 });
 
+test("a clock rollback preserves observed failure time and pairs the recovery with its alert", () => {
+  let now = 10_000_000;
+  const a = new PollAlerts(120_000, () => now);
+  const fail = { ok: false, error: "offline" } as const;
+  expect(a.update(fail)).toBeNull();
+  now += 90_000;
+  expect(a.update(fail)).toBeNull();
+  now -= 3_600_000;
+  expect(a.update(fail)).toBeNull();
+  now += 30_000;
+  const alert = a.update(fail);
+  expect(alert?.kind).toBe("failing");
+  now -= 3_600_000;
+  expect(a.update(fail)).toBeNull();
+  expect(a.update({ ok: true })).toEqual({ kind: "recovered", since: alert!.since });
+});
+
 test("alert events: stable id, empty text and media, alert details", () => {
   const e = buildAlertEvent("muse", "bot@im.bot", { code: "session_expired", message: "m", hint: "h", since: 42 }, 5_000);
   expect(e.event_id).toBe("muse:alert:session_expired:42");

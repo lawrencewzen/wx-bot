@@ -56,19 +56,23 @@ export class HealthWriter {
 
   update(r: PollHealth): void {
     const now = this.now();
+    const elapsed = now - this.lastWrite;
     if (r.ok) {
       const changed = this.h.failures > 0 || !this.h.last_ok_at;
       this.h.last_ok_at = iso(now);
       this.h.failures = 0;
       delete this.h.failing_since;
       delete this.h.last_error;
-      if (!changed && now - this.lastWrite < OK_WRITE_MS) return;
+      // After a clock rollback, publish the first fresh heartbeat immediately.
+      if (!changed && elapsed >= 0 && elapsed < OK_WRITE_MS) return;
     } else {
-      this.h.failing_since ??= iso(now);
+      // Keep the failure duration already observed, not a timestamp in the future.
+      if (!this.h.failing_since) this.h.failing_since = iso(now);
+      else if (elapsed < 0) this.h.failing_since = iso(Date.parse(this.h.failing_since) + elapsed);
       this.h.failures++;
       this.h.last_error = r.error;
     }
-    this.write();
+    this.write(now);
   }
 
   /** Clean shutdown: the binding is no longer being polled. */
@@ -76,8 +80,7 @@ export class HealthWriter {
     rmSync(this.path, { force: true });
   }
 
-  private write() {
-    const now = this.now();
+  private write(now = this.now()) {
     this.h.updated_at = iso(now);
     this.lastWrite = now;
     try {
