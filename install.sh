@@ -209,25 +209,35 @@ if [[ ! -f "$CFG" ]]; then
   install -m 0600 "$TMP/config.json" "$CFG"
   echo "wrote example config to $CFG (mode 0600); edit webhook.url before running."
 fi
+# Seed proxies only on first creation. Keep pre-existing files intact even if
+# the current shell has different settings (or just a partial set). Only copy
+# single-line literals compatible with both EnvironmentFile and the sh helper.
+seed_proxies() {
+  local name value
+  local -a lines=()
+  local literal='^[][a-zA-Z0-9.,:/@%+_=?*-]+$'
+  for name in https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY; do
+    value="${!name:-}"
+    [[ -n "$value" ]] || continue
+    if [[ ! "$value" =~ $literal ]]; then
+      echo "skipped proxy import: set proxy variables manually in the env file (expected plain KEY=value lines)" >&2
+      return 0
+    fi
+    lines+=("$name=$value")
+  done
+  if [[ ${#lines[@]} -gt 0 ]]; then
+    printf '\n' >> "$TMP/env"
+    printf '%s\n' "${lines[@]}" >> "$TMP/env"
+    echo "copied this shell's proxy settings into the env template"
+  fi
+}
+
 ENVFILE="${CFGDIR}/env"
 if [[ ! -f "$ENVFILE" ]]; then
   repo_file examples/env.example "$TMP/env"
+  if [[ "$OS" == linux ]]; then seed_proxies; fi
   install -m 0600 "$TMP/env" "$ENVFILE"
   echo "wrote env template to $ENVFILE (mode 0600); fill WXBOT_WEBHOOK_KEY (and friends)."
-fi
-
-# ---------- proxy (Linux) ----------
-# Services start without the shell's proxy variables. On cloud machines whose
-# only way out is a proxy, wx-bot run would then never reach WeChat.
-if [[ "$OS" == linux ]]; then
-  PROXY_LINES="$(env | grep -iE '^(https?|all|no)_proxy=' | sort || true)"
-  if [[ -n "$PROXY_LINES" ]]; then
-    { grep -viE '^(https?|all|no)_proxy=' "$ENVFILE" || true; printf '%s\n' "$PROXY_LINES"; } > "$TMP/env.new"
-    if ! cmp -s "$TMP/env.new" "$ENVFILE"; then
-      install -m 0600 "$TMP/env.new" "$ENVFILE"
-      echo "copied this shell's proxy settings to $ENVFILE (the service needs them to reach WeChat)"
-    fi
-  fi
 fi
 
 # ---------- service unit (only with --service) ----------
