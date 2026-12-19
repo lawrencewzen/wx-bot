@@ -1,11 +1,13 @@
 import { POLL_TIMEOUT_SLACK_MS, type IlinkClient } from "./client.ts";
 import { buildEvent, encodeEvent, type MediaSink, type WxEvent } from "./events.ts";
+import { CURSOR_LOAD_ERROR } from "./errors.ts";
 import type { Inbox } from "./inbox.ts";
 import { sleep } from "./sleep.ts";
 import { ERR_CODE_EXPIRED, type IncomingMessage } from "./types.ts";
 
 /** Per-binding persisted state the poller needs. */
 export interface PollerStore {
+  /** Return "" for a new binding; reject when its saved cursor cannot be read. */
   loadCursor(): Promise<string>;
   saveCursor(cursor: string): Promise<void>;
   saveTokens(tokens: Record<string, string>): Promise<void>;
@@ -103,11 +105,23 @@ export class Poller {
    */
   async run(signal?: AbortSignal, deadlineMs?: number): Promise<PollerExit> {
     const o = this.o;
-    let cursor = "";
-    try {
-      cursor = await o.store.loadCursor();
-    } catch (err) {
-      this.log("warn", `load cursor: ${(err as Error).message}`);
+    // A failed read is not an empty cursor. Do not fetch or overwrite the
+    // checkpoint until its previous value is known.
+    let cursor: string;
+    for (let attempt = 1; ; attempt++) {
+      if (signal?.aborted) return "stopped";
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) return "deadline";
+      try {
+        cursor = await o.store.loadCursor();
+        break;
+      } catch {
+        if (signal?.aborted) return "stopped";
+        this.log("warn", CURSOR_LOAD_ERROR);
+        this.health({ ok: false, error: CURSOR_LOAD_ERROR });
+        const delay = attempt >= o.maxFailures ? o.backoffDelayMs : o.retryDelayMs;
+        if (deadlineMs !== undefined && Date.now() + delay >= deadlineMs) return "deadline";
+        await sleep(delay, signal);
+      }
     }
     let pollTimeout = boundedPollTimeout(o.pollTimeoutMs);
     let failures = 0;

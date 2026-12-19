@@ -289,6 +289,50 @@ test("onQueued fires once for a new event and swallows callback errors", async (
   expect(events.length).toBe(1);
 });
 
+test("a transient cursor read error cannot start a poll from the beginning", async () => {
+  const { store } = memStore();
+  let reads = 0;
+  store.loadCursor = async () => {
+    if (++reads < 4) throw new Error("private storage detail");
+    return "saved";
+  };
+  const t = setup(['{"get_updates_buf":"next"}', '{"ret":-14}'], { extra: { store } });
+  expect(await t.done).toBe("expired");
+  expect(reads).toBe(4);
+  expect(t.il.requests.map((r) => JSON.parse(r.body).get_updates_buf)).toEqual(["saved", "next"]);
+  expect(t.health).toEqual([
+    ...Array(3).fill({ ok: false, error: "load cursor failed; check state storage" }), { ok: true },
+  ]);
+});
+
+test("stopping a cursor read retry never starts a new poll", async () => {
+  const { store } = memStore();
+  let reads = 0;
+  store.loadCursor = async () => { reads++; throw new Error("unavailable"); };
+  const t = setup(['{"ret":-14}'], { extra: { store, retryDelayMs: 60_000 } });
+  await until(() => t.health.length > 0 || t.il.requests.length > 0, 1000, "first attempt");
+  t.ctl.abort();
+  expect(await t.done).toBe("stopped");
+  expect(reads).toBe(1);
+  expect(t.il.requests).toHaveLength(0);
+});
+
+test("cursor retry respects the poll deadline and does not overwrite the checkpoint", async () => {
+  const { store } = memStore();
+  let writes = 0;
+  store.loadCursor = async () => { throw new Error("unavailable"); };
+  store.saveCursor = async () => { writes++; };
+  const il = fakeIlink(['{"ret":-14}']);
+  const client = new IlinkClient({ bot_token: "x", base_url: il.url, ilink_bot_id: "b", ilink_user_id: "u" });
+  const poller = new Poller({
+    binding: "b", client, store, inbox: new Inbox(memorySql()), media: memSink(), allow: new Set(),
+    retryDelayMs: 90_000,
+  });
+  expect(await poller.run(undefined, Date.now() + 60_000)).toBe("deadline");
+  expect(il.requests).toHaveLength(0);
+  expect(writes).toBe(0);
+});
+
 test("non-owner senders are not queued even if forwardUnallowed is true", async () => {
   const body = JSON.stringify({
     get_updates_buf: "c-drop",

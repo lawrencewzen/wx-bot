@@ -29,6 +29,12 @@ test("alert events: stable id, empty text and media, alert details", () => {
   expect(e.alert).toEqual({ code: "session_expired", message: "m", hint: "h", since: 42 });
 });
 
+test("waiting to read a cursor is not an iLink incident", () => {
+  const alerts = new PollAlerts(0);
+  expect(alerts.update({ ok: false, error: "load cursor failed; check state storage" })).toBeNull();
+  expect(alerts.update({ ok: true })).toBeNull();
+});
+
 test("Inbox.waiting counts old, unleased messages only", () => {
   let now = 0;
   const box = new Inbox(memorySql(), () => now);

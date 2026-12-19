@@ -5,6 +5,8 @@ import { FlagError, parseFlags } from "../flags.ts";
 import { ago, describePoll, proxyFromEnv } from "../health.ts";
 import { statusOf, type BindingStatus } from "./status.ts";
 
+import { CURSOR_LOAD_ERROR } from "@wx-bot/core";
+
 const USAGE = `usage: wx-bot health [--binding B] [--grace 2m] [--liveness]
 
 Checks that wx-bot run is receiving WeChat messages. Prints one line per
@@ -59,6 +61,7 @@ export function judge(st: BindingStatus, graceMs: number, shellProxy: string, li
       } else if (p.proxy) {
         hint = `the service uses proxy ${p.proxy}; if its credentials changed, update ~/.config/wx-bot/env and restart the service`;
       }
+      if (p.error === CURSOR_LOAD_ERROR) hint = "check state directory permissions; retrying automatically";
       return { ok: false, line: `${n}: ${describePoll(p)}; ${hint}` };
     }
   }

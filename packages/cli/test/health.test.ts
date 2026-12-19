@@ -55,6 +55,15 @@ const st = (poll: PollStatus, extra: Partial<BindingStatus> = {}): BindingStatus
 });
 const failing = (proxy: string, for_ms = 180_000): PollStatus => ({ state: "failing", for_ms, failures: 9, error: "Unable to connect", proxy });
 
+test("a local cursor read failure is not a proxy failure or a reason to restart", () => {
+  const status = st({ ...failing(""), error: "load cursor failed; check state storage" });
+  const verdict = judge(status, 0, "http://proxy:3128");
+  expect(verdict.ok).toBe(false);
+  expect(verdict.line).toContain("state directory");
+  expect(verdict.line).not.toContain("proxy");
+  expect(judge(status, 0, "", true).ok).toBe(true);
+});
+
 test("judge", () => {
   expect(judge(st({ state: "ok", for_ms: 3000 }), 120_000, "").ok).toBe(true);
   expect(judge(st({ state: "starting" }), 120_000, "").ok).toBe(true);

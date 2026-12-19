@@ -1,3 +1,6 @@
+/** A local startup problem, not an iLink connection failure. */
+export const CURSOR_LOAD_ERROR = "load cursor failed; check state storage";
+
 /** Machine-readable failure kinds, mapped to HTTP status by the API layer. */
 export type ErrorKind =
   | "bad_request" // 400
