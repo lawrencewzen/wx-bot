@@ -210,6 +210,45 @@ test("queue failure keeps cursor", async () => {
   expect(t.health[0]).toEqual({ ok: false, error: "queue message: disk full" });
 });
 
+test("retry a failed checkpoint without fetching or queueing the batch again", async () => {
+  const { s, store } = memStore();
+  s.cursor = "saved";
+  const attempts: string[] = [];
+  const queued: string[] = [];
+  store.saveCursor = async (c) => {
+    attempts.push(c);
+    if (attempts.length === 1) throw new Error("disk full");
+    s.cursor = c;
+  };
+  const batch = JSON.stringify({ get_updates_buf: "next", msgs: [{ message_id: 42, from_user_id: "wxid_owner" }] });
+  const t = setup([batch, '{"errcode":-14}'], { extra: { store, onQueued: (ev: WxEvent) => void queued.push(ev.event_id) } });
+  expect(await t.done).toBe("expired");
+  expect(attempts).toEqual(["next", "next"]);
+  expect(s.cursor).toBe("next");
+  expect(t.il.requests.map((r) => JSON.parse(r.body).get_updates_buf)).toEqual(["saved", "next"]);
+  expect(t.health).toEqual([{ ok: false, error: "save cursor failed; check state storage" }, { ok: true }]);
+  expect(queued).toEqual(["xiaox:42"]);
+  expect(t.events()).toHaveLength(1);
+});
+
+test("abort interrupts a cursor retry and leaves the old checkpoint intact", async () => {
+  const { s, store } = memStore();
+  s.cursor = "saved";
+  let writes = 0;
+  store.saveCursor = async () => {
+    writes++;
+    throw new Error("disk full");
+  };
+  const t = setup(['{"get_updates_buf":"next"}', '{"errcode":-14}'], { extra: { store, retryDelayMs: 60_000 } });
+  await until(() => writes > 0, 3000, "failed write");
+  t.ctl.abort();
+  expect(await t.done).toBe("stopped");
+  expect(writes).toBe(1);
+  expect(s.cursor).toBe("saved");
+  expect(t.il.requests).toHaveLength(1);
+  expect(t.health).toEqual([{ ok: false, error: "save cursor failed; check state storage" }]);
+});
+
 test("onQueued fires once for a new event and swallows callback errors", async () => {
   const msg = { message_id: 41, from_user_id: "wxid_owner", create_time_ms: 1760000000000, item_list: [{ type: 1, text_item: { text: "hi" } }] };
   const queued: WxEvent[] = [];

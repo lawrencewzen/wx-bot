@@ -6,7 +6,7 @@
 //   the WeChat owner directly; see agentStalledText.
 
 import { EVENT_SCHEMA, type WxEvent } from "./events.ts";
-import type { PollHealth } from "./poller.ts";
+import { CURSOR_SAVE_ERROR, type PollHealth } from "./poller.ts";
 
 /** Poll errors shorter than this are retried silently. */
 export const ALERT_GRACE_MS = 2 * 60_000;
@@ -67,6 +67,8 @@ export class PollAlerts {
       this.alerted = false;
       return was ? { kind: "recovered", since: Math.floor(since / 1000) } : null;
     }
+    // Leave any existing incident alone until a full poll succeeds.
+    if (h.error === CURSOR_SAVE_ERROR) return null;
     if (!this.failingSince) this.failingSince = now;
     if (this.alerted || now - this.failingSince < this.graceMs) return null;
     this.alerted = true;
