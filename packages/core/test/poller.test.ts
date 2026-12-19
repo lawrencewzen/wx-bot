@@ -452,3 +452,69 @@ test("deadline stops before a poll that would overrun", async () => {
   });
   expect(await p.run(undefined, Date.now() + 5_000)).toBe("deadline");
 });
+
+test("stopping during a CDN body read leaves the message and cursor for replay", async () => {
+  const key = new Uint8Array(16);
+  const plain = new TextEncoder().encode("replayed");
+  let downloads = 0;
+  const cdn = serve(() => {
+    if (++downloads > 1) return new Response(encryptAes128Ecb(plain, key));
+    return new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array([1])); },
+    }));
+  });
+  stops.push(cdn.stop);
+  const body = JSON.stringify({
+    get_updates_buf: "c1",
+    msgs: [{
+      message_id: 72, from_user_id: "wxid_owner",
+      item_list: [{ type: ItemType.Image, image_item: { aeskey: toHex(key), media: { full_url: cdn.url } } }],
+    }],
+  });
+  const il = fakeIlink([body, body]);
+  const { s, store } = memStore();
+  const inbox = new Inbox(memorySql());
+  const sink = memSink();
+  const health: PollHealth[] = [];
+  const client = new IlinkClient({ bot_token: "t", base_url: il.url, ilink_bot_id: "bot", ilink_user_id: "wxid_owner" });
+  const poller = new Poller({
+    binding: "x", client, store, inbox, media: sink, allow: new Set(["wxid_owner"]), onHealth: (h) => health.push(h),
+  });
+  const ctl = new AbortController();
+  const done = poller.run(ctl.signal);
+  await until(() => downloads === 1, 3000, "first media request");
+  ctl.abort();
+  expect(await done).toBe("stopped");
+  expect(downloads).toBe(1);
+  expect(s.cursor).toBe("");
+  expect(inbox.claim(["x"], 1, 1000)).toEqual([]);
+  expect(sink.files.size).toBe(0);
+  expect(health).toEqual([]);
+
+  const retryCtl = new AbortController();
+  const replay = poller.run(retryCtl.signal);
+  await until(() => s.cursor === "c1", 3000, "replayed message");
+  retryCtl.abort();
+  expect(await replay).toBe("stopped");
+  expect(downloads).toBe(2);
+  expect(JSON.parse(il.requests[1]!.body).get_updates_buf).toBe("");
+  expect(inbox.claim(["x"], 10, 1000)).toHaveLength(1);
+  expect([...sink.files.values()]).toEqual([plain]);
+});
+
+test("stopping during the CDN retry delay prevents the next download attempt", async () => {
+  let downloads = 0;
+  const client = new IlinkClient({ bot_token: "t", base_url: "http://ilink.test", ilink_bot_id: "bot", ilink_user_id: "owner" }, {
+    downloadRetryDelaysMs: [60_000],
+    fetch: async () => {
+      downloads++;
+      return new Response(null, { status: 503 });
+    },
+  });
+  const ctl = new AbortController();
+  const done = client.downloadMedia({ full_url: "https://cdn.test/img" }, new Uint8Array(16), ctl.signal);
+  await Bun.sleep(10);
+  ctl.abort(new Error("stop"));
+  await expect(done).rejects.toThrow("stop");
+  expect(downloads).toBe(1);
+});
