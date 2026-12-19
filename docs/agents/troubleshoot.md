@@ -12,6 +12,7 @@
 
 | 输出 | 原因 | 处理 |
 | --- | --- | --- |
+| `starting` | 服务已启动，尚未记录首次成功轮询 | 先不要重启。首轮长轮询可能超过 15 秒，稍后再运行 `wx-bot health --grace 0`；如果变为 `stalled` 或 `failing`，按下方对应提示处理 |
 | `login expired` / `not logged in` | 登录过期 | 重新扫码登录（[Grok 第 6 步](grok.md#安装步骤) / [Muse 第 3 步](muse.md)），然后重启服务 |
 | `wx-bot run is not running` | 服务没在运行 | 按下方「服务没在运行」处理 |
 | `the service has no proxy but this shell uses …` | 服务没带代理，连不上微信 | 按 [Muse 第 2 步](muse.md) 的命令把代理变量写进 `~/.config/wx-bot/env` |

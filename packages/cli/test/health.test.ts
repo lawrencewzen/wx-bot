@@ -80,6 +80,17 @@ test("judge", () => {
   expect(judge(st(failing("")), 120_000, "").line).toContain("check the network");
 });
 
+test("zero grace requires a recorded successful poll even during startup", () => {
+  const starting = st({ state: "starting" });
+  const verdict = judge(starting, 0, "");
+  expect(verdict.ok).toBe(false);
+  expect(verdict.line).toContain("starting");
+  expect(verdict.line).toContain("check again");
+  expect(judge(starting, 0, "", true).ok).toBe(true);
+  expect(judge(st(failing("", -1)), 0, "").ok).toBe(false); // clock moved backwards
+  expect(judge(st({ state: "ok", for_ms: 0 }), 0, "").ok).toBe(true);
+});
+
 test("judge --liveness only flags a stopped or stuck run", () => {
   expect(judge(st(failing("")), 120_000, "http://p:1", true).ok).toBe(true);
   expect(judge(st({ state: "ok" }, { expired: true }), 120_000, "", true).ok).toBe(true);
