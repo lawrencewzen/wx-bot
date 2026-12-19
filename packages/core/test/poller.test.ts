@@ -136,6 +136,42 @@ test("business error keeps cursor; replay delivers once", async () => {
   expect(t.health.slice(0, 3)).toEqual([{ ok: false, error: "getupdates ret=-1 errcode=0" }, { ok: true }, { ok: true }]);
 });
 
+test("malformed getupdates batches retry from the last good cursor without partial delivery", async () => {
+  const malformed = [
+    "null", "[]", "\"bad\"",
+    '{"get_updates_buf":"lost","msgs":{}}',
+    '{"get_updates_buf":"lost","msgs":"bad"}',
+    '{"get_updates_buf":"lost","msgs":[{"message_id":9,"from_user_id":"wxid_owner","context_token":"bad"},null]}',
+    '{"msgs":[{"message_id":9,"from_user_id":"wxid_owner","item_list":{}}]}',
+    '{"msgs":[{"message_id":9,"from_user_id":"wxid_owner","item_list":[null]}]}',
+    '{"get_updates_buf":{}}',
+  ];
+  const t = setup([
+    '{"get_updates_buf":"saved","msgs":[{"from_user_id":"stranger","item_list":{}}]}',
+    ...malformed,
+    '{"get_updates_buf":"next","msgs":[{"message_id":10,"from_user_id":"wxid_owner"}]}',
+    '{"errcode":-14,"msgs":[null]}',
+  ]);
+  expect(await t.done).toBe("expired");
+  expect(t.il.requests.map((r) => JSON.parse(r.body).get_updates_buf)).toEqual([
+    "", ...malformed.map(() => "saved"), "saved", "next",
+  ]);
+  expect(t.health).toEqual([
+    { ok: true }, ...malformed.map(() => ({ ok: false, error: "getupdates: invalid response" })), { ok: true },
+  ]);
+  expect(t.events().map((e) => e.event_id)).toEqual(["xiaox:10"]);
+  expect(t.s.tokens).toEqual({});
+  expect(t.s.cursor).toBe("next");
+});
+
+test("a malformed message list cannot mask an expired session or business error", async () => {
+  const t = setup(['{"ret":2,"msgs":{}}', '{"ret":-14,"msgs":{}}']);
+  expect(await t.done).toBe("expired");
+  expect(t.health).toEqual([{ ok: false, error: "getupdates ret=2 errcode=0" }]);
+  expect(t.s.expired).toBe(true);
+  expect(t.il.requests).toHaveLength(2);
+});
+
 test("transport errors are reported as unhealthy until a poll succeeds", async () => {
   const t = setup([]);
   await until(() => t.health.some((h) => h.ok), 3000, "first ok");

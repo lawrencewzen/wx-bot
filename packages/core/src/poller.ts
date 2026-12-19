@@ -12,6 +12,22 @@ export interface PollerStore {
   markExpired(): Promise<void>;
 }
 
+const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+
+// Check batch containers before any messages are handled. Error replies may
+// omit or carry unusable batch data: let the usual expiry/error paths win.
+function validBatch(resp: unknown, allow: ReadonlySet<string>): boolean {
+  if (!isObject(resp)) return false;
+  if (resp.ret || resp.errcode) return true;
+  if (resp.get_updates_buf != null && typeof resp.get_updates_buf !== "string") return false;
+  if (resp.msgs == null) return true;
+  return Array.isArray(resp.msgs) && resp.msgs.every((msg) => {
+    if (!isObject(msg)) return false;
+    if (typeof msg.from_user_id !== "string" || !allow.has(msg.from_user_id) || msg.item_list == null) return true;
+    return Array.isArray(msg.item_list) && msg.item_list.every(isObject);
+  });
+}
+
 export interface PollerOptions {
   binding: string;
   client: IlinkClient;
@@ -105,6 +121,7 @@ export class Poller {
       let resp;
       try {
         resp = await o.client.getUpdates(cursor, pollTimeout, signal);
+        if (!validBatch(resp, o.allow)) throw new Error("getupdates: invalid response");
       } catch (err) {
         if (signal?.aborted) return "stopped";
         this.log("warn", `getupdates error (failures ${failures + 1}): ${(err as Error).message}`);
