@@ -5,8 +5,9 @@
 // - Agent side broken (queued messages not taken for a while): wx-bot tells
 //   the WeChat owner directly; see agentStalledText.
 
+import { CURSOR_LOAD_ERROR } from "./errors.ts";
 import { EVENT_SCHEMA, type WxEvent } from "./events.ts";
-import type { PollHealth } from "./poller.ts";
+import { CURSOR_SAVE_ERROR, type PollHealth } from "./poller.ts";
 
 /** Poll errors shorter than this are retried silently. */
 export const ALERT_GRACE_MS = 2 * 60_000;
@@ -51,6 +52,7 @@ export function buildAlertEvent(binding: string, toBotId: string, info: AlertInf
  */
 export class PollAlerts {
   private failingSince = 0;
+  private lastUpdate = 0;
   private alerted = false;
 
   constructor(
@@ -59,7 +61,12 @@ export class PollAlerts {
   ) {}
 
   update(h: PollHealth): { kind: "failing"; since: number; error: string } | { kind: "recovered"; since: number } | null {
+    if (!h.ok && h.error === CURSOR_LOAD_ERROR) return null;
     const now = this.now();
+    // Preserve observed grace time across clock rollbacks. Once alerted,
+    // keep the same incident timestamp for the matching recovery event.
+    if (this.failingSince && !this.alerted && now < this.lastUpdate) this.failingSince -= this.lastUpdate - now;
+    this.lastUpdate = now;
     if (h.ok) {
       const since = this.failingSince;
       const was = this.alerted;
@@ -67,6 +74,8 @@ export class PollAlerts {
       this.alerted = false;
       return was ? { kind: "recovered", since: Math.floor(since / 1000) } : null;
     }
+    // Leave any existing incident alone until a full poll succeeds.
+    if (h.error === CURSOR_SAVE_ERROR) return null;
     if (!this.failingSince) this.failingSince = now;
     if (this.alerted || now - this.failingSince < this.graceMs) return null;
     this.alerted = true;

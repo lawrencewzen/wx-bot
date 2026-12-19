@@ -17,9 +17,10 @@ Install or upgrade wx-bot (Linux / macOS only).
 Usage: install.sh [--system] [--service] [--prefix DIR] [--version vX.Y.Z] [--release]
 
 From a checkout with bun installed it builds from source; otherwise it downloads
-a release binary (musl build on Alpine) and verifies its sha256. An existing
-install is upgraded in place: config, login state and inbox are kept, and a
-running wx-bot service is restarted.
+a release binary (musl build on Alpine) and its keepalive helper, verifying
+both with the release's SHA-256 checksums. Releases before v0.4.6 do not ship
+the helper and leave any installed copy alone. Upgrades keep config, login
+state and inbox and restart a running wx-bot service.
 
   --system    install to /usr/local/bin (default: ~/.local/bin)
   --service   install systemd --user unit (Linux) or launchd plist (macOS)
@@ -126,9 +127,28 @@ fi
 
 # ---------- get the new binary into $TMP/wx-bot ----------
 
+# Match one exact release asset. Check the requested file, not just whichever
+# files from the manifest happen to exist in the temporary directory.
+release_asset() {
+  local name="$1" sum
+  sum="$(awk -v wanted="$name" '$2 == wanted || $2 == "*" wanted {print $1}' "$TMP/checksums.txt")"
+  if [[ ! "$sum" =~ ^[[:xdigit:]]{64}$ ]]; then
+    echo "expected one SHA-256 checksum for $name" >&2
+    exit 1
+  fi
+  curl -fL --retry 3 --progress-bar -o "$TMP/$name" "$BASE/$name"
+  printf '%s  %s\n' "$sum" "$name" > "$TMP/asset.sha256"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$TMP" && sha256sum -c asset.sha256 >/dev/null)
+  else
+    (cd "$TMP" && shasum -a 256 -c asset.sha256 >/dev/null)
+  fi
+}
+
 if [[ -n "${WXBOT_BINARY:-}" ]]; then
   echo "using $WXBOT_BINARY"
   cp "$WXBOT_BINARY" "$TMP/wx-bot"
+  repo_file deploy/keepalive.sh "$TMP/keepalive"
 elif [[ -n "$ROOT" && "$FORCE_RELEASE" -eq 0 && -z "$TAG" ]] && command -v bun >/dev/null 2>&1; then
   VERSION="${VERSION:-}"
   if [[ -z "$VERSION" ]] && command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -139,6 +159,7 @@ elif [[ -n "$ROOT" && "$FORCE_RELEASE" -eq 0 && -z "$TAG" ]] && command -v bun >
   (cd "$ROOT" && bun install --frozen-lockfile --production --filter @wx-bot/cli >/dev/null)
   (cd "$ROOT/packages/cli" && bun build src/main.ts --compile --minify \
     --define WXBOT_VERSION="\"${VERSION}\"" --outfile "$TMP/wx-bot" >/dev/null)
+  repo_file deploy/keepalive.sh "$TMP/keepalive"
 else
   # Always download: a dist/ left over from an older build (e.g. the Go
   # version) must never be reinstalled by accident.
@@ -149,12 +170,13 @@ else
     BASE="${WXBOT_RELEASE_URL:-https://github.com/${REPO}/releases/latest/download}"
   fi
   echo "downloading ${ASSET} (${TAG:-latest release})"
-  curl -fL --retry 3 --progress-bar -o "$TMP/$ASSET" "$BASE/$ASSET"
   curl -fsSL --retry 3 -o "$TMP/checksums.txt" "$BASE/checksums.txt"
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$TMP" && sha256sum -c --ignore-missing --quiet checksums.txt)
+  release_asset "$ASSET"
+  if [[ "$TAG" =~ ^v?0\.([0-3]\.[0-9]+|4\.[0-5])$ ]]; then
+    echo "note: $TAG predates wx-bot-keepalive; leaving any installed helper unchanged" >&2
   else
-    (cd "$TMP" && shasum -a 256 -c --ignore-missing --quiet checksums.txt)
+    release_asset wx-bot-keepalive
+    mv "$TMP/wx-bot-keepalive" "$TMP/keepalive"
   fi
   mv "$TMP/$ASSET" "$TMP/wx-bot"
 fi
@@ -169,12 +191,12 @@ fi
 cp "$TMP/wx-bot" "${TARGET}.new.$$"
 mv -f "${TARGET}.new.$$" "$TARGET"
 
-# ---------- keepalive helper (refreshed on every install / upgrade) ----------
-# Restarts wx-bot run if it is down; meant for a scheduled agent routine.
-repo_file deploy/keepalive.sh "$TMP/keepalive"
-sed 's|\$HOME/.local/bin/wx-bot|'"${TARGET}"'|' "$TMP/keepalive" > "$TMP/keepalive.sh"
-install -m 0755 "$TMP/keepalive.sh" "${BINDIR}/wx-bot-keepalive"
-echo "installed ${BINDIR}/wx-bot-keepalive"
+# ---------- keepalive helper (when supplied) ----------
+if [[ -f "$TMP/keepalive" ]]; then
+  sed 's|\$HOME/.local/bin/wx-bot|'"${TARGET}"'|' "$TMP/keepalive" > "$TMP/keepalive.sh"
+  install -m 0755 "$TMP/keepalive.sh" "${BINDIR}/wx-bot-keepalive"
+  echo "installed ${BINDIR}/wx-bot-keepalive"
+fi
 
 # ---------- config (first install only; never overwritten) ----------
 
@@ -187,25 +209,35 @@ if [[ ! -f "$CFG" ]]; then
   install -m 0600 "$TMP/config.json" "$CFG"
   echo "wrote example config to $CFG (mode 0600); edit webhook.url before running."
 fi
+# Seed proxies only on first creation. Keep pre-existing files intact even if
+# the current shell has different settings (or just a partial set). Only copy
+# single-line literals compatible with both EnvironmentFile and the sh helper.
+seed_proxies() {
+  local name value
+  local -a lines=()
+  local literal='^[][a-zA-Z0-9.,:/@%+_=?*-]+$'
+  for name in https_proxy HTTPS_PROXY http_proxy HTTP_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY; do
+    value="${!name:-}"
+    [[ -n "$value" ]] || continue
+    if [[ ! "$value" =~ $literal ]]; then
+      echo "skipped proxy import: set proxy variables manually in the env file (expected plain KEY=value lines)" >&2
+      return 0
+    fi
+    lines+=("$name=$value")
+  done
+  if [[ ${#lines[@]} -gt 0 ]]; then
+    printf '\n' >> "$TMP/env"
+    printf '%s\n' "${lines[@]}" >> "$TMP/env"
+    echo "copied this shell's proxy settings into the env template"
+  fi
+}
+
 ENVFILE="${CFGDIR}/env"
 if [[ ! -f "$ENVFILE" ]]; then
   repo_file examples/env.example "$TMP/env"
+  if [[ "$OS" == linux ]]; then seed_proxies; fi
   install -m 0600 "$TMP/env" "$ENVFILE"
   echo "wrote env template to $ENVFILE (mode 0600); fill WXBOT_WEBHOOK_KEY (and friends)."
-fi
-
-# ---------- proxy (Linux) ----------
-# Services start without the shell's proxy variables. On cloud machines whose
-# only way out is a proxy, wx-bot run would then never reach WeChat.
-if [[ "$OS" == linux ]]; then
-  PROXY_LINES="$(env | grep -iE '^(https?|all|no)_proxy=' | sort || true)"
-  if [[ -n "$PROXY_LINES" ]]; then
-    { grep -viE '^(https?|all|no)_proxy=' "$ENVFILE" || true; printf '%s\n' "$PROXY_LINES"; } > "$TMP/env.new"
-    if ! cmp -s "$TMP/env.new" "$ENVFILE"; then
-      install -m 0600 "$TMP/env.new" "$ENVFILE"
-      echo "copied this shell's proxy settings to $ENVFILE (the service needs them to reach WeChat)"
-    fi
-  fi
 fi
 
 # ---------- service unit (only with --service) ----------
@@ -226,7 +258,9 @@ if [[ "$SERVICE" -eq 1 ]]; then
     # as init (common on agent cloud computers) neither works: use keepalive.
     if [[ ! -d /run/systemd/system ]]; then
       echo "this machine was not booted with systemd: the unit above will not run."
-      echo "start wx-bot with ${BINDIR}/wx-bot-keepalive and schedule it every 10 minutes."
+      if [[ -x "${BINDIR}/wx-bot-keepalive" ]]; then
+        echo "start wx-bot with ${BINDIR}/wx-bot-keepalive and schedule it every 10 minutes."
+      fi
     elif command -v loginctl >/dev/null 2>&1; then
       if loginctl enable-linger "$(id -un)" 2>/dev/null; then
         echo "lingering enabled: the user service starts at boot"

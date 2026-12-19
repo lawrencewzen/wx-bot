@@ -12,7 +12,7 @@
 # Restart order when wx-bot run is down:
 #   1. systemctl --user restart wx-bot, if a user unit exists
 #   2. sudo -n systemctl restart wx-bot, if a system unit exists (/etc)
-#   3. pkill + setsid nohup wx-bot run (sudo -n never prompts; failure falls here)
+#   3. setsid nohup wx-bot run (pkill first only for a stalled poller)
 set -u
 WXBOT="${WXBOT:-$HOME/.local/bin/wx-bot}"
 ENVFILE="${HOME}/.config/wx-bot/env"
@@ -40,13 +40,12 @@ how=""
 if [ "$live_rc" -ne 0 ]; then
 	# Restart only when wx-bot run is really down. Any other failure (bad
 	# config, missing env var) would kill a working process; report it instead.
-	case "$live" in
-	*"is not running"* | *stalled*) ;;
-	*)
+	# Match the binding verdict, not arbitrary text like "/home/installed".
+	down="$(printf '%s\n' "$live" | LC_ALL=C grep -E '^[a-z0-9_-]+: (wx-bot run is not running; |stalled \(no update for )')"
+	if [ "$live_rc" -ne 1 ] || [ -z "$down" ]; then
 		echo "NEED_USER: wx-bot health 无法运行：$(printf '%s' "$live" | head -1)"
 		exit 1
-		;;
-	esac
+	fi
 	# Prefer the service manager; fall back to a detached process with the env file.
 	# /run/systemd/system exists only when this machine was booted with systemd.
 	if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 &&
@@ -62,7 +61,10 @@ if [ "$live_rc" -ne 0 ]; then
 		fi
 	fi
 	if [ -z "$how" ]; then
-		pkill -f "wx-bot.* run$" 2>/dev/null
+		# A missing process needs no cleanup; other instances may be healthy.
+		case "$down" in
+		*": stalled ("*) pkill -f "wx-bot.* run$" 2>/dev/null ;;
+		esac
 		mkdir -p "$(dirname "$LOG")"
 		(
 			if command -v setsid >/dev/null 2>&1; then
@@ -73,7 +75,21 @@ if [ "$live_rc" -ne 0 ]; then
 		)
 		how="nohup wx-bot run (log: ${LOG})"
 	fi
-	sleep 15
+	if [ "${WXBOT_KEEPALIVE_FAST:-0}" = 1 ]; then
+		# Probe after 1, 3 and 7 seconds of sleep. Keep the original sleep
+		# budget and final checks if no early probe confirms every binding.
+		for delay in 1 2 4 8; do
+			sleep "$delay"
+			[ "$delay" -lt 8 ] || break
+			early="$("$WXBOT" health --grace 0 2>/dev/null)" || continue
+			# Older CLIs also exit 0 for "starting". Only grep exit 1
+			# (no non-ok lines) shortens the wait; errors fall back.
+			printf '%s\n' "$early" | LC_ALL=C grep -Eqv '^[a-z0-9_-]+: ok \(last poll [0-9hms]+ ago\)$'
+			[ "$?" -eq 1 ] && break
+		done
+	else
+		sleep 15
+	fi
 	if ! "$WXBOT" health --liveness >/dev/null 2>&1; then
 		echo "NEED_USER: wx-bot 启动失败（${how}）：$("$WXBOT" health 2>&1 | head -1)"
 		exit 1

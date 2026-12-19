@@ -1,7 +1,7 @@
 import { allowlist, type Inbox, type InboxCounts } from "@wx-bot/core";
 import { existsSync } from "node:fs";
 import { DELIVERY_WEBHOOK, inboxPath, loadConfig, type Binding, type Config } from "../config.ts";
-import { describePoll, healthPath, pollStatus, readHealth, type PollStatus } from "../health.ts";
+import { describePoll, healthPath, pollStatus, readHealth, sessionStamp, type PollStatus } from "../health.ts";
 import { openInbox } from "../sqlite.ts";
 import { Store } from "../state.ts";
 
@@ -9,6 +9,8 @@ export interface BindingStatus {
   name: string;
   logged_in: boolean;
   expired: boolean;
+  /** A live poller reports a different login timestamp from the one on disk. */
+  login_changed?: true;
   bot_id: string;
   cursor_set: boolean;
   allowlist: string[];
@@ -33,7 +35,10 @@ function host(url: string): string {
   }
 }
 
+export const LOGIN_CHANGED_HINT = "saved login changed; restart the service";
+
 export function statusOf(cfg: Config, b: Binding, box?: Inbox): BindingStatus {
+  const health = readHealth(healthPath(cfg.state_dir, b.name));
   const st: BindingStatus = {
     name: b.name,
     logged_in: false,
@@ -43,7 +48,7 @@ export function statusOf(cfg: Config, b: Binding, box?: Inbox): BindingStatus {
     allowlist: [],
     delivery: b.delivery,
     webhook_host: host(b.webhook.url),
-    poll: pollStatus(readHealth(healthPath(cfg.state_dir, b.name))),
+    poll: pollStatus(health),
   };
   if (box) st.inbox = box.stats(b.name);
   let loginUser = "";
@@ -56,6 +61,11 @@ export function statusOf(cfg: Config, b: Binding, box?: Inbox): BindingStatus {
       st.logged_in = true;
       st.bot_id = redactBotId(s.ilink_bot_id);
       loginUser = s.ilink_user_id;
+      if (!st.expired && st.poll.state !== "not_running" && st.poll.state !== "stalled") {
+        const active = sessionStamp(health?.session_created_at);
+        const saved = sessionStamp(s.created_at);
+        if (active && saved && active !== saved) st.login_changed = true;
+      }
     } catch {}
   } catch {}
   st.allowlist = [...allowlist(loginUser)].sort();
@@ -82,7 +92,7 @@ export async function cmdStatus(configPath: string, args: string[]): Promise<num
         `binding: ${st.name}`,
         `  logged_in: ${st.logged_in}`,
         `  expired: ${st.expired}`,
-        `  poll: ${describePoll(st.poll)}`,
+        `  poll: ${st.login_changed ? LOGIN_CHANGED_HINT : describePoll(st.poll)}`,
         `  bot_id: ${st.bot_id}`,
         `  cursor: ${st.cursor_set ? "set" : "unset"}`,
         `  allowlist: ${st.allowlist.join(", ")}`,

@@ -251,6 +251,8 @@ wx-bot 只处理**扫码登录的那个微信号**发给 ClawBot 的消息，回
 - 容器部署时，Agent 与 wx-bot 共享网络命名空间（如 compose 的 `network_mode: service:<agent>`），通过 `127.0.0.1` 互访。
 - `webhook.key` 与 `local_api.token` 使用不同的随机值。
 - `state_dir` 必须持久化：其中有登录会话、游标和收件箱（`inbox.db`）。
+- 同一个 `state_dir` 只运行一个 `wx-bot run`，即便监听端口不同。多个 binding 放在同一份配置里。服务退出或崩溃后自动释放锁，**不要删除** `.wx-bot-run.lock`。`status`、`health` 和 `inbox` 命令仍可并行使用。
+- 锁依赖本地文件系统的 SQLite 文件锁，不覆盖旧版进程、其他数据目录或 Cloudflare Workers。同一个微信号不要在多处同时轮询。
 
 ## 9. 聊天记录（可选）
 

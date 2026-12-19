@@ -47,6 +47,31 @@ test("text is split and carries the context token", async () => {
   expect(m.client_id).toMatch(/^wxbot-[0-9a-f]{16}$/);
 });
 
+test("a changed login stops the next text chunk, upload attempt, caption or attachment", async () => {
+  const session = { bot_token: "test", base_url: "https://example.invalid", ilink_bot_id: "bot", ilink_user_id: "owner" };
+  const data = new Uint8Array([1, 2]);
+  for (const steps of [["sendmessage", "sendmessage"], ["getuploadurl", "upload", "upload", "sendmessage", "sendmessage"]]) {
+    for (let stop = 0; stop < steps.length; stop++) {
+      const requests: string[] = [];
+      const client = new IlinkClient(session, {
+        canSend: () => requests.length < stop,
+        fetch: async (input) => {
+          const step = new URL(String(input)).pathname.split("/").pop()!;
+          requests.push(step);
+          if (step === "getuploadurl") return Response.json({ upload_full_url: "https://example.invalid/upload" });
+          if (step === "upload") return new Response(null, { status: requests.length === 2 ? 503 : 200, headers: { "x-encrypted-param": "mock" } });
+          return Response.json({ ret: 0 });
+        },
+      });
+      const send = steps[0] === "sendmessage"
+        ? client.sendText("owner", "x".repeat(2001))
+        : client.sendMedia("owner", { data, fileName: "a.pdf", itemType: ItemType.File, caption: "attachment" });
+      await expect(send).rejects.toMatchObject({ kind: "expired" });
+      expect(requests).toEqual(steps.slice(0, stop));
+    }
+  }
+});
+
 test("file upload: encrypted body, md5, caption first, original name kept", async () => {
   const f = fake();
   f.client.contextTokens.set("owner", "ctx");
@@ -92,4 +117,18 @@ test("expired session surfaces as kind expired", async () => {
   const err = await sendMessage(c, allowlist("o"), { binding: "b", to: "o", text: "x" }).catch((e) => e);
   expect(err).toBeInstanceOf(WxBotError);
   expect(err.kind).toBe("expired");
+});
+
+test("sendmessage errcode stops later chunks even when ret is zero or absent", async () => {
+  for (const reply of [{ errcode: 1 }, { ret: 0, errcode: "1" }]) {
+    let calls = 0;
+    const client = new IlinkClient(
+      { bot_token: "t", base_url: "https://ilink.test", ilink_bot_id: "b", ilink_user_id: "o" },
+      { fetch: async () => { calls++; return Response.json(reply); } },
+    );
+    client.contextTokens.set("o", "ctx");
+    const send = sendMessage(client, allowlist("o"), { binding: "b", to: "o", text: "x".repeat(2001) });
+    await expect(send).rejects.toMatchObject({ kind: "upstream", message: "/ilink/bot/sendmessage: errcode=1" });
+    expect(calls).toBe(1);
+  }
 });

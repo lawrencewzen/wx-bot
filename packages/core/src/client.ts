@@ -2,7 +2,9 @@ import { aesEcbPaddedSize, bytes, parseAesKey, portableCrypto, randomBytes, toBa
 import { WxBotError } from "./errors.ts";
 import { appHeaders } from "./headers.ts";
 import { parseIlinkJson } from "./json.ts";
+import { readMediaBody } from "./media-body.ts";
 import { baseName, splitText } from "./text.ts";
+import { sleep } from "./sleep.ts";
 import {
   BASE_INFO,
   DEFAULT_CDN_BASE,
@@ -28,6 +30,13 @@ export interface ClientOptions {
   timeoutMs?: number;
   /** Backoff between CDN download retries (default 1s, then 3s). */
   downloadRetryDelaysMs?: number[];
+  /**
+   * Extra wait past the getupdates hold before giving up (default 10s).
+   * The server may answer right as the hold ends; this keeps that response.
+   */
+  pollSlackMs?: number;
+  /** Synchronously recheck the sending session before each outbound message or upload request. */
+  canSend?: () => boolean;
 }
 
 export interface MediaToSend {
@@ -44,6 +53,15 @@ const DOWNLOAD_ATTEMPT_TIMEOUT_MS = 90_000;
 const DOWNLOAD_MAX_ATTEMPTS = 3;
 const DOWNLOAD_RETRY_DELAYS_MS = [1_000, 3_000];
 const TYPING_TICKET_TTL_MS = 20 * 60 * 60_000;
+/** Added to the getupdates hold. Matches the official plugin's client-side margin. */
+export const POLL_TIMEOUT_SLACK_MS = 10_000;
+/**
+ * After abort(), how long fetch or the body read may take to reject.
+ * Bun can leave both pending on a half-open socket; past this the caller moves on.
+ */
+const ABORT_SETTLE_MS = 500;
+/** setTimeout coerces larger delays to 1ms, which would abort a healthy long-poll immediately. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /** Talks to the iLink bot API for one logged-in binding. */
 export class IlinkClient {
@@ -54,8 +72,10 @@ export class IlinkClient {
   private readonly crypto: MediaCrypto;
   private readonly cdnBase: string;
   private readonly timeoutMs: number;
+  private readonly pollSlackMs: number;
   private readonly downloadRetryDelaysMs: number[];
   private readonly typingTickets = new Map<string, { ticket: string; expiresAt: number }>();
+  private readonly canSend?: () => boolean;
   /** Latest context_token per wxid; required to reply. */
   readonly contextTokens = new Map<string, string>();
 
@@ -67,7 +87,9 @@ export class IlinkClient {
     this.crypto = opts.crypto ?? portableCrypto;
     this.cdnBase = (opts.cdnBase ?? DEFAULT_CDN_BASE).replace(/\/+$/, "");
     this.timeoutMs = opts.timeoutMs ?? 15_000;
+    this.pollSlackMs = nonNegative(opts.pollSlackMs, POLL_TIMEOUT_SLACK_MS);
     this.downloadRetryDelaysMs = opts.downloadRetryDelaysMs ?? DOWNLOAD_RETRY_DELAYS_MS;
+    this.canSend = opts.canSend;
   }
 
   loadTokens(tokens: Record<string, string>): void {
@@ -114,28 +136,80 @@ export class IlinkClient {
 
   /**
    * One getupdates long-poll. A client-side timeout (server held the request
-   * past timeoutMs + 10s) returns an empty response, like the official plugin.
+   * past timeoutMs + pollSlackMs) returns an empty response, like the official
+   * plugin. The deadline does not depend on AbortSignal: Bun can leave fetch()
+   * or resp.text() pending on a half-open socket after abort, and awaiting that
+   * forever stalls the poller with no error. A caller abort settles immediately.
    */
   async getUpdates(cursor: string, timeoutMs: number, signal?: AbortSignal): Promise<GetUpdatesResponse> {
+    if (signal?.aborted) throw abortError(signal.reason);
+
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(new Error("poll timeout")), timeoutMs + 10_000);
-    const onAbort = () => ctl.abort(signal?.reason);
+    const hold = nonNegative(timeoutMs, 0);
+    const budget = Math.min(hold + this.pollSlackMs, MAX_TIMER_MS);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    let timedOut = false;
+    let resp: Response | undefined;
+
+    let rejectGate: (err: unknown) => void = () => {};
+    const gate = new Promise<never>((_, reject) => {
+      rejectGate = reject;
+    });
+    const onAbort = () => {
+      const err = abortError(signal?.reason);
+      ctl.abort(err);
+      rejectGate(err);
+    };
     signal?.addEventListener("abort", onAbort, { once: true });
-    try {
-      const resp = await this.fetch(`${this.baseUrl}/ilink/bot/getupdates`, {
+    timer = setTimeout(() => {
+      timedOut = true;
+      ctl.abort(new Error("poll timeout"));
+      grace = setTimeout(() => {
+        if (!settled) rejectGate(new Error(`getupdates hung after ${budget}ms; abort did not settle the request`));
+      }, ABORT_SETTLE_MS);
+    }, budget);
+
+    const work = (async () => {
+      const r = await this.fetch(`${this.baseUrl}/ilink/bot/getupdates`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...appHeaders(this.token) },
         body: JSON.stringify({ get_updates_buf: cursor, base_info: BASE_INFO }),
         signal: ctl.signal,
       });
-      if (resp.status !== 200) throw new Error(`getupdates: status ${resp.status}`);
-      return parseIlinkJson<GetUpdatesResponse>(await resp.text());
+      resp = r;
+      if (r.status !== 200) {
+        await r.body?.cancel().catch(() => {});
+        throw new Error(`getupdates: status ${r.status}`);
+      }
+      return parseIlinkJson<GetUpdatesResponse>(await r.text());
+    })();
+    const guarded = work.then(
+      (value) => {
+        settled = true;
+        return value;
+      },
+      (err) => {
+        settled = true;
+        throw err;
+      },
+    );
+    // A read abandoned after the deadline can reject later. That must not be unhandled.
+    void guarded.catch(() => {});
+
+    try {
+      return await Promise.race([guarded, gate]);
     } catch (err) {
-      if (ctl.signal.aborted && !signal?.aborted) return {};
+      if (signal?.aborted) throw err;
+      if (timedOut && !settled) throw err;
+      if (timedOut || ctl.signal.aborted) return {};
       throw err;
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
+      if (grace !== undefined) clearTimeout(grace);
       signal?.removeEventListener("abort", onAbort);
+      if (!settled) cancelBody(resp);
     }
   }
 
@@ -172,7 +246,8 @@ export class IlinkClient {
   }
 
   /** Download and decrypt one CDN media item. */
-  async downloadMedia(media: CDNMedia, aesKeyOverride?: Uint8Array): Promise<Uint8Array> {
+  async downloadMedia(media: CDNMedia, aesKeyOverride?: Uint8Array, signal?: AbortSignal): Promise<Uint8Array> {
+    signal?.throwIfAborted();
     const key = aesKeyOverride && aesKeyOverride.length > 0 ? aesKeyOverride : parseAesKey(media.aes_key ?? "");
     let url: string;
     if (media.full_url) url = media.full_url;
@@ -183,51 +258,40 @@ export class IlinkClient {
     let lastErr: Error = new Error("cdn download failed");
     let attempts = 0;
     for (let attempt = 1; attempt <= DOWNLOAD_MAX_ATTEMPTS; attempt++) {
+      if (attempt > 1) await sleep(this.downloadRetryDelaysMs[attempt - 2] ?? 0, signal);
+      signal?.throwIfAborted();
       attempts = attempt;
       let resp: Response;
       try {
-        resp = await this.fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_ATTEMPT_TIMEOUT_MS) });
+        const timeout = AbortSignal.timeout(DOWNLOAD_ATTEMPT_TIMEOUT_MS);
+        resp = await this.fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
       } catch (err) {
         lastErr = err as Error;
-        if (attempt < DOWNLOAD_MAX_ATTEMPTS) {
-          await sleep(this.downloadRetryDelaysMs[attempt - 1] ?? 0);
-          continue;
-        }
-        break;
+        continue;
       }
 
       if (resp.status !== 200) {
         lastErr = new Error(`cdn download: status ${resp.status}`);
         await resp.body?.cancel();
-        if (retryableDownloadStatus(resp.status) && attempt < DOWNLOAD_MAX_ATTEMPTS) {
-          await sleep(this.downloadRetryDelaysMs[attempt - 1] ?? 0);
-          continue;
-        }
+        if (retryableDownloadStatus(resp.status)) continue;
         break;
       }
 
-      const len = Number(resp.headers.get("content-length") ?? "0");
-      if (len > MAX_MEDIA_BYTES) {
-        await resp.body?.cancel();
-        throw withAttemptCount(new WxBotError("too_large", "media too large (>100 MB)"), attempt);
-      }
-      let encrypted: Uint8Array;
+      let encrypted: Uint8Array | null;
       try {
-        encrypted = new Uint8Array(await resp.arrayBuffer());
+        encrypted = await readMediaBody(resp, MAX_MEDIA_BYTES);
       } catch (err) {
         lastErr = err as Error;
-        if (attempt < DOWNLOAD_MAX_ATTEMPTS) {
-          await sleep(this.downloadRetryDelaysMs[attempt - 1] ?? 0);
-          continue;
-        }
-        break;
+        continue;
       }
-      if (encrypted.length > MAX_MEDIA_BYTES) {
+      if (encrypted === null) {
         throw withAttemptCount(new WxBotError("too_large", "media too large (>100 MB)"), attempt);
       }
       // Decrypt after a successful download; do not retry crypto failures.
+      signal?.throwIfAborted();
       return this.crypto.decryptAesEcb(encrypted, key);
     }
+    signal?.throwIfAborted();
     throw withAttemptCount(lastErr, attempts);
   }
 
@@ -277,10 +341,19 @@ export class IlinkClient {
     return { downloadParam, aesKeyHex, cipherSize };
   }
 
+  private checkSendSession(): void {
+    if (this.canSend && this.canSend() !== true) {
+      throw new WxBotError("expired", "saved login changed, expired or unavailable; check the login and restart the service");
+    }
+  }
+
   /** POST ciphertext to the CDN; returns the x-encrypted-param download param. */
   private async uploadBytes(url: string, data: Uint8Array): Promise<string> {
     let lastErr: Error = new Error("cdn upload failed");
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    // Space the existing three CDN attempts; never retry sendmessage here.
+    for (const delay of [0, 1_000, 3_000]) {
+      if (delay) await sleep(delay);
+      this.checkSendSession(); // Outside the transport retry handler.
       let resp: Response;
       try {
         resp = await this.fetch(url, {
@@ -313,6 +386,7 @@ export class IlinkClient {
   }
 
   private async post<T = Record<string, unknown>>(path: string, body: unknown): Promise<T> {
+    this.checkSendSession();
     let resp: Response;
     try {
       resp = await this.fetch(this.baseUrl + path, {
@@ -338,7 +412,10 @@ export class IlinkClient {
     if (ret === ERR_CODE_EXPIRED || errcode === ERR_CODE_EXPIRED) {
       throw new WxBotError("expired", `${path}: ilink session expired (errcode -14)`);
     }
-    if (path === "/ilink/bot/sendmessage" && ret !== 0) throw new WxBotError("upstream", `${path}: ret=${ret}`);
+    if (path === "/ilink/bot/sendmessage") {
+      if (ret !== 0) throw new WxBotError("upstream", `${path}: ret=${ret}`);
+      if (errcode !== 0) throw new WxBotError("upstream", `${path}: errcode=${errcode}`);
+    }
     return parsed as T;
   }
 }
@@ -366,8 +443,21 @@ function withAttemptCount(err: Error, attempts: number): Error {
   if (err instanceof WxBotError) return new WxBotError(err.kind, err.message + suffix, { cause: err });
   return new Error(`${err.message}${suffix}`, { cause: err });
 }
+function nonNegative(ms: number | undefined, fallback: number): number {
+  return typeof ms === "number" && Number.isFinite(ms) && ms >= 0 ? ms : fallback;
+}
 
-function sleep(ms: number): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((r) => setTimeout(r, ms));
+function abortError(reason: unknown): Error {
+  if (reason instanceof Error) return reason;
+  if (typeof reason === "string" && reason) return new Error(reason);
+  return new Error("aborted");
+}
+
+function cancelBody(resp: Response | undefined): void {
+  try {
+    const pending = resp?.body?.cancel();
+    if (pending) void pending.catch(() => {});
+  } catch {
+    // The body may already be closed. Cleanup must not hide the poll error.
+  }
 }

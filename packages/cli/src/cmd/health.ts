@@ -1,14 +1,18 @@
+import { CURSOR_SAVE_ERROR } from "@wx-bot/core";
 import { loadConfig } from "../config.ts";
 import { parseDuration } from "../duration.ts";
 import { FlagError, parseFlags } from "../flags.ts";
 import { ago, describePoll, proxyFromEnv } from "../health.ts";
-import { statusOf, type BindingStatus } from "./status.ts";
+import { LOGIN_CHANGED_HINT, statusOf, type BindingStatus } from "./status.ts";
+
+import { CURSOR_LOAD_ERROR } from "@wx-bot/core";
 
 const USAGE = `usage: wx-bot health [--binding B] [--grace 2m] [--liveness]
 
-Checks that wx-bot run is receiving WeChat messages. Prints one line per
+Checks the login and recorded poll status. Prints one line per
 binding; exits 1 if any binding is unhealthy (with a hint), 0 otherwise.
-Connection errors shorter than --grace count as healthy (still retrying).
+Positive grace tolerates startup and ignores errors shorter than --grace.
+With --grace 0, the poller must report ok; starting is not ready yet.
 --liveness only checks that wx-bot run is up and polling; connection errors
 and expired logins are left to the alert events wx-bot run sends the agent.
 `;
@@ -35,27 +39,34 @@ export function judge(st: BindingStatus, graceMs: number, shellProxy: string, li
     if (st.poll.state === "not_running" || st.poll.state === "stalled") return judge(st, graceMs, shellProxy);
     return { ok: true, line: `${n}: running (${describePoll(st.poll)})` };
   }
+  if (st.login_changed) return { ok: false, line: `${n}: ${LOGIN_CHANGED_HINT}` };
   if (st.expired) return { ok: false, line: `${n}: login expired; run \`wx-bot login ${n}\`, then restart the service` };
   if (!st.logged_in) return { ok: false, line: `${n}: not logged in; run \`wx-bot login ${n}\`, then restart the service` };
   const p = st.poll;
   switch (p.state) {
-    case "ok":
     case "starting":
+      return graceMs === 0
+        ? { ok: false, line: `${n}: starting; waiting for the first successful poll, check again shortly` }
+        : { ok: true, line: `${n}: ${describePoll(p)}` };
+    case "ok":
       return { ok: true, line: `${n}: ${describePoll(p)}` };
     case "not_running":
       return { ok: false, line: `${n}: wx-bot run is not running; start or restart the service` };
     case "stalled":
       return { ok: false, line: `${n}: ${describePoll(p)}; restart the service` };
     case "failing": {
-      if (p.for_ms! < graceMs) return { ok: true, line: `${n}: retrying for ${ago(p.for_ms!)}: ${p.error ?? ""}` };
+      if (graceMs > 0 && p.for_ms! < graceMs) return { ok: true, line: `${n}: retrying for ${ago(p.for_ms!)}: ${p.error ?? ""}` };
       let hint = "check the network, then restart the service";
-      if (shellProxy && shellProxy !== p.proxy) {
+      if (p.error === CURSOR_SAVE_ERROR) {
+        hint = "check disk space and state directory permissions; retrying automatically";
+      } else if (shellProxy && shellProxy !== p.proxy) {
         hint = p.proxy
           ? `the service uses proxy ${p.proxy} but this shell uses ${shellProxy}; update the proxy lines in ~/.config/wx-bot/env and restart the service`
           : `the service has no proxy but this shell uses ${shellProxy}; add the proxy variables to ~/.config/wx-bot/env and restart the service`;
       } else if (p.proxy) {
         hint = `the service uses proxy ${p.proxy}; if its credentials changed, update ~/.config/wx-bot/env and restart the service`;
       }
+      if (p.error === CURSOR_LOAD_ERROR) hint = "check state directory permissions; retrying automatically";
       return { ok: false, line: `${n}: ${describePoll(p)}; ${hint}` };
     }
   }

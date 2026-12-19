@@ -59,6 +59,7 @@ export async function buildEvent(
   client: IlinkClient,
   sink: MediaSink,
   log: (msg: string) => void = () => {},
+  signal?: AbortSignal,
 ): Promise<WxEvent> {
   const msgid = String(msg.message_id);
   const createdMs = msg.create_time_ms ?? 0;
@@ -76,10 +77,13 @@ export async function buildEvent(
       fileName = dot > 0 ? `${fileName.slice(0, dot)}_${index}${fileName.slice(dot)}` : `${fileName}_${index}`;
     }
     try {
-      const data = await client.downloadMedia(cdn, keyOverride);
+      const data = await client.downloadMedia(cdn, keyOverride, signal);
+      signal?.throwIfAborted();
       const { path } = await sink({ binding, messageId: msgid, type, fileName, createdAt: created, data });
       media.push({ type, path, file_name: fileName, size: data.length });
     } catch (err) {
+      // An interrupted download must be replayed, not persisted as a media error.
+      signal?.throwIfAborted();
       const reason = (err as Error).message;
       log(`download ${type}: ${reason}`);
       mediaErrors.push(name ? `${type} ${name}: ${reason}` : `${type}: ${reason}`);

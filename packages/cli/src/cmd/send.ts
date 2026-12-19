@@ -123,8 +123,19 @@ async function tryLocalSend(
     // The request may have been sent; do not retry directly.
     return { reached: true, error: `local api send (outcome unknown, not retried): ${(err as Error).message}` };
   }
-  const raw = await resp.text();
-  if (resp.status < 300) return { reached: true };
+  // Only HTTP 200 confirms a completed /v1/send (docs/protocol.md).
+  // Discarding that response must not delay or overturn the confirmation.
+  if (resp.status < 300) {
+    void resp.body?.cancel().catch(() => undefined);
+    if (resp.status === 200) return { reached: true };
+    return { reached: true, error: `local api send (outcome unknown, not retried): HTTP ${resp.status}` };
+  }
+  let raw: string;
+  try {
+    raw = await resp.text();
+  } catch {
+    return { reached: true, error: `local api send: HTTP ${resp.status} (response body unavailable, not retried)` };
+  }
   try {
     const e = JSON.parse(raw) as { error?: string };
     if (e.error) return { reached: true, error: `${e.error} (HTTP ${resp.status})` };

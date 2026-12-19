@@ -12,11 +12,13 @@
 
 | 输出 | 原因 | 处理 |
 | --- | --- | --- |
+| `starting` | 服务已启动，尚未记录首次成功轮询 | 先不要重启。首轮长轮询可能超过 15 秒，稍后再运行 `wx-bot health --grace 0`；如果变为 `stalled` 或 `failing`，按下方对应提示处理 |
 | `login expired` / `not logged in` | 登录过期 | 重新扫码登录（[Grok 第 6 步](grok.md#安装步骤) / [Muse 第 3 步](muse.md)），然后重启服务 |
 | `wx-bot run is not running` | 服务没在运行 | 按下方「服务没在运行」处理 |
 | `the service has no proxy but this shell uses …` | 服务没带代理，连不上微信 | 按 [Muse 第 2 步](muse.md) 的命令把代理变量写进 `~/.config/wx-bot/env` |
 | `the service uses proxy A but this shell uses B` 或 `if its credentials changed` | 代理地址或密码换了 | 同上，重新写一遍 env 文件 |
 | `stalled` 或其他 `failing` | 卡住或网络问题 | 重启服务；仍不行把输出告诉用户 |
+| `saved login changed` | 已重新登录，运行中的轮询仍在使用旧会话 | 重启服务后再查，无需再次扫码。仅在两端都有可比较的登录时间时提示；重新登录后即使没有提示，也要重启服务 |
 
 重启服务：Muse 用 `sudo systemctl restart wx-bot`，Grok 用 `systemctl --user restart wx-bot`。断线期间发来的消息一般会在恢复后补收。
 
@@ -115,3 +117,11 @@ date -u
 
 - 你发出的消息里写的 id，要和最新 `QR PNG:` 路径里的 id 一致，且当前时间早于 `expires_at`。
 - 聊天界面可能按路径缓存图片：只发日志里给出的路径，**不要**复制或改名；v0.4.7 起文件名带二维码 id，不会和以前的重名。
+
+## 启动前检查
+
+运行 `wx-bot doctor` 可在配置尚未填写或环境变量缺失时查看启动文件。它只检查文件元数据，不读取配置内容、登录态或消息，不执行脚本，不连接微信，也不启停服务。退出码 0 表示检查完成，**不是**已开机自启或连接成功。可用全局 `--config` 指定检查的配置文件，其余位置按安装脚本默认路径判断，未覆盖自定义目录或容器的外部调度器。
+
+- Linux：Muse 通常用系统 unit，Grok 用用户 unit，只看到其中一份是正常的。两份都在时先确认归属，不要同时启动。没有 systemd 启动目录时，即使 unit 存在也不能据此认定能自启；确认平台是否允许定时任务或独立常驻桥。
+- macOS：LaunchAgent 文件存在不等于已加载，也不代表登录前会启动。
+- `unknown` 可能是符号链接或无法检查，不是丢失。服务状态、linger、平台权限、休眠、重置后 HOME 是否保留，都要另行确认。单凭缺少文件不应自动重装或恢复人为停止的服务。

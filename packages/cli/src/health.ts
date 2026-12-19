@@ -9,6 +9,8 @@ export interface HealthFile {
   pid: number;
   started_at: string;
   updated_at: string;
+  /** Creation time of the saved login used by this poller, when available. */
+  session_created_at?: string;
   last_ok_at?: string;
   failing_since?: string;
   failures: number;
@@ -24,6 +26,13 @@ export const STALE_MS = 5 * 60_000;
 export const healthPath = (stateDir: string, binding: string) => join(stateDir, binding, "health.json");
 
 const iso = (ms: number) => new Date(ms).toISOString();
+
+/** Compare only timestamps in Store.saveSession's format, never credentials. */
+export function sessionStamp(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  const ms = Date.parse(value);
+  if (Number.isFinite(ms) && iso(ms) === value) return value;
+}
 
 /** The proxy Bun's fetch uses for https URLs, with user:password removed. */
 export function proxyFromEnv(env: Record<string, string | undefined> = process.env): string {
@@ -44,9 +53,11 @@ export class HealthWriter {
   constructor(
     private readonly path: string,
     private readonly now: () => number = Date.now,
+    sessionCreatedAt?: string,
   ) {
     const t = iso(this.now());
     this.h = { pid: process.pid, started_at: t, updated_at: t, failures: 0, proxy: proxyFromEnv() };
+    this.h.session_created_at = sessionStamp(sessionCreatedAt);
     this.write();
   }
 
@@ -56,19 +67,23 @@ export class HealthWriter {
 
   update(r: PollHealth): void {
     const now = this.now();
+    const elapsed = now - this.lastWrite;
     if (r.ok) {
       const changed = this.h.failures > 0 || !this.h.last_ok_at;
       this.h.last_ok_at = iso(now);
       this.h.failures = 0;
       delete this.h.failing_since;
       delete this.h.last_error;
-      if (!changed && now - this.lastWrite < OK_WRITE_MS) return;
+      // After a clock rollback, publish the first fresh heartbeat immediately.
+      if (!changed && elapsed >= 0 && elapsed < OK_WRITE_MS) return;
     } else {
-      this.h.failing_since ??= iso(now);
+      // Keep the failure duration already observed, not a timestamp in the future.
+      if (!this.h.failing_since) this.h.failing_since = iso(now);
+      else if (elapsed < 0) this.h.failing_since = iso(Date.parse(this.h.failing_since) + elapsed);
       this.h.failures++;
       this.h.last_error = r.error;
     }
-    this.write();
+    this.write(now);
   }
 
   /** Clean shutdown: the binding is no longer being polled. */
@@ -76,8 +91,7 @@ export class HealthWriter {
     rmSync(this.path, { force: true });
   }
 
-  private write() {
-    const now = this.now();
+  private write(now = this.now()) {
     this.h.updated_at = iso(now);
     this.lastWrite = now;
     try {
