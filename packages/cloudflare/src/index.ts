@@ -12,10 +12,10 @@
 //   DELETE /b/<binding>/session        log out: stop polling, forget credentials
 //   GET|PUT /b/<binding>/config        delivery, webhook
 //   GET  /b/<binding>/media/<key>      download stored media
-//   /b/<binding>/v1/...                the standard API (send, status, events, ack)
+//   /b/<binding>/v1/...                the standard API (send, typing, status, events, ack)
 //
 // Agents in the same Worker can skip HTTP and call the object over RPC:
-//   env.WXBOT.get(env.WXBOT.idFromName("muse")).send({...}) / .pull() / .ack([...])
+//   env.WXBOT.get(env.WXBOT.idFromName("muse")).send({...}) / .typing({...}) / .pull() / .ack([...])
 
 import { DurableObject } from "cloudflare:workers";
 import {
@@ -31,6 +31,7 @@ import {
   QR_MAX_EXPIRY,
   safeEqual,
   sendMessage,
+  setTyping,
   WxBotError,
   type InboxCounts,
   type MediaSink,
@@ -39,6 +40,7 @@ import {
   type Session,
   type Sql,
   type SqlValue,
+  type TypingRequest,
   type WebhookConfig,
 } from "@wx-bot/core";
 
@@ -156,6 +158,11 @@ export class WxBinding extends DurableObject<Env> {
     await sendMessage(await this.liveClient(), await this.allow(), { ...req, binding });
   }
 
+  async typing(req: Omit<TypingRequest, "binding">): Promise<void> {
+    const binding = await this.binding();
+    await setTyping(await this.liveClient(), await this.allow(), { ...req, binding });
+  }
+
   async pull(opts: { limit?: number; leaseMs?: number } = {}): Promise<unknown[]> {
     const b = await this.binding();
     if ((await this.config()).delivery !== "pull") throw new WxBotError("not_found", `binding "${b}" does not use pull delivery`);
@@ -242,6 +249,7 @@ export class WxBinding extends DurableObject<Env> {
         const cfg = await this.config();
         return createApiHandler({
           send: (r) => this.send({ to: r.to, text: r.text, media: r.media, caption: r.caption }),
+          typing: (r) => this.typing({ to: r.to, on: r.on }),
           status: async () => [await this.status()],
           inbox: this.inbox,
           pullBindings: cfg.delivery === "pull" ? [name] : [],

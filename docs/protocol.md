@@ -235,6 +235,27 @@ image=@a.jpg   或 file=@a.pdf   或 video=@a.mp4   （最多一个文件，≤ 
 
 **限制**：微信只显示纯文本，Markdown 请在 Agent 侧去掉；单文件上限 100 MB；回复依赖用户最近发来消息时的上下文，长时间未互动可能无法主动推送。
 
+### 「正在输入」提示（可选）
+
+长任务可在开始处理时开启提示，在 `send` 结束后关闭。简单回复可跳过。提示失败时直接忽略，不重试，照常发送回复。
+
+```bash
+wx-bot typing --binding <binding> --to <from_wxid> on || true
+# 处理任务并用 wx-bot send 回复
+wx-bot typing --binding <binding> --to <from_wxid> off || true
+```
+
+命令优先使用 `wx-bot run` 的本地 API，复用守护进程的代理设置和票据缓存。仅在本地 API 健康检查失败时直连微信。已发出的请求不会改为直连重试。
+
+```
+POST /v1/typing
+Content-Type: application/json
+
+{"binding": "xiaox", "to": "wxid_xxx", "on": true}
+```
+
+`on` 必须是布尔值，`true` 开启，`false` 关闭。鉴权、收件人和 `context_token` 要求与 `/v1/send` 相同。成功返回 HTTP 200 和 `{"ok": true}`，失败返回 `{"error": "<原因>"}`。Cloudflare Worker 使用 `POST /b/<binding>/v1/typing`。
+
 ## 6. 媒体文件
 
 `media[].path` 是 wx-bot 所在机器上的绝对路径。Agent 与 wx-bot 不在同一文件系统时（例如两个容器），需要把 `media_dir` 挂载为共享卷，并保证两边路径一致；否则 Agent 读不到附件。
