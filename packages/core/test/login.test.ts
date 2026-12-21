@@ -1,6 +1,21 @@
 import { afterEach, expect, test } from "bun:test";
 import { LoginApi } from "../src/login.ts";
-import { serve } from "./helpers.ts";
+import { serve, until } from "./helpers.ts";
+
+function hang(signal?: AbortSignal | null): Promise<Response> {
+  return new Promise((_, reject) => {
+    if (!signal) return;
+    if (signal.aborted) {
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    signal.addEventListener(
+      "abort",
+      () => reject(signal.reason ?? new DOMException("Aborted", "AbortError")),
+      { once: true },
+    );
+  });
+}
 
 const stops: (() => void)[] = [];
 afterEach(() => stops.splice(0).forEach((s) => s()));
@@ -89,4 +104,53 @@ test("maxQr Infinity keeps refreshing until aborted", async () => {
   }, ctl.signal, Infinity);
   await expect(p).rejects.toThrow();
   expect(shown).toEqual([1, 2, 3, 4, 5]);
+});
+
+test("caller abort signal still applies the per-request timeout", async () => {
+  const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+  const seen: number[] = [];
+  AbortSignal.timeout = ((ms: number) => {
+    seen.push(ms);
+    return originalTimeout(30);
+  }) as typeof AbortSignal.timeout;
+  try {
+    const api = new LoginApi({
+      authBase: "https://auth.example",
+      fetch: async (_input, init) => hang(init?.signal),
+    });
+    const ctl = new AbortController();
+
+    const started = Date.now();
+    await expect(api.checkQrStatus("qr", undefined, ctl.signal)).resolves.toEqual({
+      state: "pending",
+      host: "https://auth.example",
+    });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(seen).toContain(40_000);
+    expect(ctl.signal.aborted).toBe(false);
+
+    seen.length = 0;
+    await expect(api.getQrCode(ctl.signal)).rejects.toThrow();
+    expect(seen).toContain(15_000);
+    expect(ctl.signal.aborted).toBe(false);
+  } finally {
+    AbortSignal.timeout = originalTimeout;
+  }
+});
+
+test("caller abort still cancels a QR status check that also has a timeout", async () => {
+  let seen: AbortSignal | undefined;
+  const api = new LoginApi({
+    authBase: "https://auth.example",
+    fetch: async (_input, init) => {
+      seen = init?.signal ?? undefined;
+      return hang(init?.signal);
+    },
+  });
+  const ctl = new AbortController();
+  const pending = api.checkQrStatus("qr", undefined, ctl.signal);
+  await until(() => seen !== undefined, 1_000, "status fetch");
+  expect(seen).not.toBe(ctl.signal);
+  ctl.abort();
+  await expect(pending).rejects.toThrow();
 });

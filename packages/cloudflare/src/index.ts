@@ -82,6 +82,19 @@ const K = {
   login: "login",
 } as const;
 
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(finish, ms);
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    }
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
+
 function doSql(storage: DurableObjectStorage): Sql {
   const bind = (p: SqlValue[]) => p.map((v) => (v instanceof Uint8Array ? v.slice().buffer : v));
   return {
@@ -101,6 +114,8 @@ export class WxBinding extends DurableObject<Env> {
   private client?: IlinkClient;
   private pollAbort?: AbortController;
   private alarmStartedAt: number | null = null;
+  /** True while loginStep() is polling a QR. GET /login must not wake() during that. */
+  private loginRunning = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -147,6 +162,15 @@ export class WxBinding extends DurableObject<Env> {
     await this.ctx.storage.delete(K.expired);
     if (cursor !== undefined) await this.ctx.storage.put(K.cursor, cursor);
     this.client = undefined;
+    await this.wake();
+  }
+
+  /**
+   * End the in-flight alarm slice and schedule the next one immediately.
+   * setAlarm does not preempt a running alarm(); without the abort, login and
+   * config changes wait out the current slice (up to ALARM_SLICE_MS).
+   */
+  private async wake(): Promise<void> {
     this.pollAbort?.abort();
     await this.ctx.storage.setAlarm(Date.now());
   }
@@ -210,7 +234,7 @@ export class WxBinding extends DurableObject<Env> {
     const path = url.pathname;
     try {
       if (path === "/login" && req.method === "POST") return json(200, await this.startLogin());
-      if (path === "/login" && req.method === "GET") return json(200, (await this.ctx.storage.get(K.login)) ?? { status: "idle" });
+      if (path === "/login" && req.method === "GET") return json(200, await this.loginView());
       if (path === "/session" && req.method === "PUT") {
         const b = (await req.json()) as { session?: Session; context_tokens?: Record<string, string>; cursor?: string };
         if (!b.session?.bot_token || !b.session.base_url) throw new WxBotError("bad_request", "session.bot_token and session.base_url are required");
@@ -219,9 +243,10 @@ export class WxBinding extends DurableObject<Env> {
       }
       if (path === "/session" && req.method === "DELETE") {
         // Log out: stop polling and forget credentials; the inbox is kept.
+        // Abort before deleting so an in-flight QR check is less likely to write login back.
+        this.pollAbort?.abort();
         await this.ctx.storage.delete([K.session, K.tokens, K.cursor, K.expired, K.login]);
         this.client = undefined;
-        this.pollAbort?.abort();
         return json(200, { ok: true });
       }
       if (path === "/config" && req.method === "GET") {
@@ -234,7 +259,7 @@ export class WxBinding extends DurableObject<Env> {
         if (c.delivery !== "webhook" && c.delivery !== "pull") throw new WxBotError("bad_request", 'delivery must be "webhook" or "pull"');
         if (c.delivery === "webhook" && !c.webhook?.url) throw new WxBotError("bad_request", "webhook.url is required for webhook delivery");
         await this.ctx.storage.put(K.config, c);
-        await this.ctx.storage.setAlarm(Date.now());
+        await this.wake();
         return json(200, { ok: true });
       }
       if (path.startsWith("/media/") && req.method === "GET") {
@@ -267,39 +292,76 @@ export class WxBinding extends DurableObject<Env> {
   private async startLogin() {
     const qr = await new LoginApi().getQrCode();
     const st: LoginState = { status: "waiting", qrcode: qr.qrcode, qrcode_url: qr.imageContent, attempt: 1, updated_at: Date.now() };
+    // Abort before replacing K.login so an in-flight check cannot write the previous QR back.
+    this.pollAbort?.abort();
     await this.ctx.storage.put(K.login, st);
-    await this.ctx.storage.setAlarm(Date.now());
+    await this.wake();
     return { status: st.status, qrcode_url: st.qrcode_url, attempt: st.attempt };
   }
 
-  /** Poll the QR status until confirmed, expired (after refreshes), or deadline. */
-  private async loginStep(deadline: number): Promise<void> {
-    const api = new LoginApi();
-    for (;;) {
-      const st = await this.ctx.storage.get<LoginState>(K.login);
-      if (!st || st.status !== "waiting" || !st.qrcode) return;
-      if (Date.now() > deadline) return;
-      let next: LoginState;
-      try {
-        const r = await api.checkQrStatus(st.qrcode, st.host);
-        if (r.state === "confirmed") {
-          await this.useSession(r.session);
-          next = { status: "confirmed", updated_at: Date.now() };
-        } else if (r.state === "expired") {
-          if ((st.attempt ?? 1) >= QR_MAX_EXPIRY) next = { status: "expired", updated_at: Date.now() };
-          else {
-            const qr = await api.getQrCode();
-            next = { status: "waiting", qrcode: qr.qrcode, qrcode_url: qr.imageContent, attempt: (st.attempt ?? 1) + 1, updated_at: Date.now() };
+  private async loginView(): Promise<LoginState | { status: "idle" }> {
+    const st = await this.ctx.storage.get<LoginState>(K.login);
+    // Recovery when the slice missed startLogin's wake (or never armed).
+    // get_qrcode_status is a ~30-35s long poll, so a running loginStep() must
+    // not be treated as stale just because updated_at has not moved yet.
+    if (st?.status === "waiting" && !this.loginRunning) await this.wake();
+    return st ?? { status: "idle" };
+  }
+
+  /** True when storage still holds the waiting QR this loginStep() iteration started with. */
+  private async loginMatches(st: LoginState): Promise<boolean> {
+    const cur = await this.ctx.storage.get<LoginState>(K.login);
+    return cur?.status === "waiting" && !!st.qrcode && cur.qrcode === st.qrcode;
+  }
+
+  /** Poll the QR status until confirmed, expired (after refreshes), aborted, or deadline. */
+  private async loginStep(deadline: number, signal: AbortSignal): Promise<void> {
+    this.loginRunning = true;
+    try {
+      const api = new LoginApi();
+      while (!signal.aborted && Date.now() <= deadline) {
+        const st = await this.ctx.storage.get<LoginState>(K.login);
+        if (signal.aborted) return;
+        if (!st || st.status !== "waiting" || !st.qrcode) return;
+        let next: LoginState;
+        try {
+          const r = await api.checkQrStatus(st.qrcode, st.host, signal);
+          if (r.state === "confirmed") {
+            // useSession() calls wake() and aborts this slice. A successful scan
+            // still has to be recorded as confirmed, so this path cannot require
+            // !signal.aborted. It does require that K.login is still this QR.
+            if (!(await this.loginMatches(st))) return;
+            await this.useSession(r.session);
+            if (await this.loginMatches(st)) {
+              await this.ctx.storage.put(K.login, { status: "confirmed", updated_at: Date.now() });
+            }
+            return;
           }
-        } else {
-          next = { ...st, host: r.host, updated_at: Date.now() };
+          if (signal.aborted) return;
+          if (r.state === "expired") {
+            if ((st.attempt ?? 1) >= QR_MAX_EXPIRY) next = { status: "expired", updated_at: Date.now() };
+            else {
+              const qr = await api.getQrCode(signal);
+              if (signal.aborted) return;
+              next = { status: "waiting", qrcode: qr.qrcode, qrcode_url: qr.imageContent, attempt: (st.attempt ?? 1) + 1, updated_at: Date.now() };
+            }
+          } else {
+            next = { ...st, host: r.host, updated_at: Date.now() };
+          }
+        } catch (err) {
+          // Waking the slice aborts the in-flight status check. That is not a failed login.
+          if (signal.aborted) return;
+          next = { status: "failed", error: (err as Error).message, updated_at: Date.now() };
         }
-      } catch (err) {
-        next = { status: "failed", error: (err as Error).message, updated_at: Date.now() };
+        // startLogin() / DELETE /session may have replaced or removed K.login
+        // while this check was in flight. Do not write the old result back.
+        if (signal.aborted || !(await this.loginMatches(st))) return;
+        await this.ctx.storage.put(K.login, next);
+        if (next.status !== "waiting") return;
+        await sleep(1000, signal);
       }
-      await this.ctx.storage.put(K.login, next);
-      if (next.status !== "waiting") return;
-      await new Promise((r) => setTimeout(r, 1000));
+    } finally {
+      this.loginRunning = false;
     }
   }
 
@@ -322,50 +384,67 @@ export class WxBinding extends DurableObject<Env> {
     this.inbox.prune(RETENTION_MS);
 
     // Login, polling and delivery run side by side: a pending QR login must
-    // not pause message flow for the current session.
-    const tasks: Promise<unknown>[] = [this.loginStep(deadline)];
+    // not pause message flow for the current session. The same signal ends
+    // the slice early when login or config is updated.
     const ctl = new AbortController();
     this.pollAbort = ctl;
     const stopAt = setTimeout(() => ctl.abort(), Math.max(0, deadline - Date.now()));
-
-    let client: IlinkClient | undefined;
     try {
-      client = await this.liveClient();
-    } catch {
-      client = undefined;
-    }
-    if (client) {
-      const cfg = await this.config();
-      const storage = this.ctx.storage;
-      const poller = new Poller({
-        binding: name,
-        client,
-        inbox: this.inbox,
-        allow: await this.allow(),
-        media: this.mediaSink(),
-        log: (level, msg) => console[level === "info" ? "log" : level](`[${name}] ${msg}`),
-        store: {
-          loadCursor: async () => (await storage.get<string>(K.cursor)) ?? "",
-          saveCursor: (c) => storage.put(K.cursor, c),
-          saveTokens: (t) => storage.put(K.tokens, t),
-          markExpired: async () => {
-            await storage.put(K.expired, new Date().toISOString());
-            this.client = undefined;
-          },
-        },
-      });
-      tasks.push(poller.run(ctl.signal, deadline).finally(() => ctl.abort()));
-    }
-    const cfg = await this.config();
-    if (cfg.delivery === "webhook" && cfg.webhook?.url) tasks.push(this.deliverLoop(name, cfg.webhook, ctl.signal));
+      const tasks: Promise<unknown>[] = [this.loginStep(deadline, ctl.signal)];
 
-    await Promise.allSettled(tasks);
-    clearTimeout(stopAt);
-    // Keep going while there is work: a live session, pending login, or undelivered webhooks.
+      let client: IlinkClient | undefined;
+      try {
+        client = await this.liveClient();
+      } catch {
+        client = undefined;
+      }
+      if (client) {
+        const storage = this.ctx.storage;
+        const poller = new Poller({
+          binding: name,
+          client,
+          inbox: this.inbox,
+          allow: await this.allow(),
+          media: this.mediaSink(),
+          log: (level, msg) => console[level === "info" ? "log" : level](`[${name}] ${msg}`),
+          store: {
+            loadCursor: async () => (await storage.get<string>(K.cursor)) ?? "",
+            saveCursor: (c) => storage.put(K.cursor, c),
+            saveTokens: (t) => storage.put(K.tokens, t),
+            markExpired: async () => {
+              await storage.put(K.expired, new Date().toISOString());
+              this.client = undefined;
+            },
+          },
+        });
+        tasks.push(poller.run(ctl.signal, deadline).finally(() => ctl.abort()));
+      }
+      const cfg = await this.config();
+      if (cfg.delivery === "webhook" && cfg.webhook?.url) tasks.push(this.deliverLoop(name, cfg.webhook, ctl.signal));
+
+      await Promise.allSettled(tasks);
+      await this.armNext(name);
+    } finally {
+      clearTimeout(stopAt);
+    }
+  }
+
+  /**
+   * Keep going while there is work: a live session, pending login, or
+   * undelivered webhooks. A wake() during this handler already called
+   * setAlarm(now); getAlarm() is null until that happens, and a later
+   * +1s backoff must not postpone the earlier alarm.
+   */
+  private async armNext(name: string): Promise<void> {
+    const cfg = await this.config();
     const login = await this.ctx.storage.get<LoginState>(K.login);
     const pending = cfg.delivery === "webhook" && this.inbox.stats(name).pending > 0;
-    if ((await this.session()) && !(await this.ctx.storage.get(K.expired))) await this.ctx.storage.setAlarm(Date.now());
-    else if (login?.status === "waiting" || pending) await this.ctx.storage.setAlarm(Date.now() + 1000);
+    let next: number | null = null;
+    if ((await this.session()) && !(await this.ctx.storage.get(K.expired))) next = Date.now();
+    else if (login?.status === "waiting" || pending) next = Date.now() + 1_000;
+    if (next === null) return;
+    const existing = await this.ctx.storage.getAlarm();
+    if (existing === null || next < existing) await this.ctx.storage.setAlarm(next);
   }
 
   private async deliverLoop(name: string, webhook: WebhookConfig, signal: AbortSignal) {
