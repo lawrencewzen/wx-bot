@@ -40,6 +40,12 @@ const sleep = (ms: number, signal?: AbortSignal) =>
     );
   });
 
+/** Keep the per-request timeout even when the caller also passes a longer-lived abort signal. */
+function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
 /** QR login against the iLink auth host. */
 export class LoginApi {
   private readonly authBase: string;
@@ -60,7 +66,7 @@ export class LoginApi {
         "Content-Type": "application/json",
       },
       body: '{"local_token_list":[]}',
-      signal: signal ?? AbortSignal.timeout(15_000),
+      signal: requestSignal(signal, 15_000),
     });
     if (resp.status !== 200) throw new Error(`get qrcode: status ${resp.status}`);
     const r = (await resp.json()) as { ret?: number; qrcode?: string; qrcode_img_content?: string };
@@ -85,7 +91,7 @@ export class LoginApi {
     try {
       const resp = await this.fetch(
         `${host.replace(/\/+$/, "")}/ilink/bot/get_qrcode_status?${new URLSearchParams({ qrcode })}`,
-        { headers: appIdentityHeaders(), signal: signal ?? AbortSignal.timeout(40_000) },
+        { headers: appIdentityHeaders(), signal: requestSignal(signal, 40_000) },
       );
       r = await resp.json();
     } catch (err) {

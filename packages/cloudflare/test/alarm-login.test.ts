@@ -134,6 +134,11 @@ interface Harness {
   webhookUrls: string[];
   /** When true, get_qrcode_status stays open until its abort signal fires. */
   hangStatus: boolean;
+  /**
+   * When set, get_qrcode_status waits for this promise and ignores abort.
+   * Used to let an old check return after K.login has already changed.
+   */
+  holdStatus?: Promise<void>;
   runAlarm: () => { promise: Promise<void>; settled: () => boolean };
 }
 
@@ -147,6 +152,7 @@ function harness(): Harness {
     statusUrls: [],
     webhookUrls: [],
     hangStatus: false,
+    holdStatus: undefined,
     runAlarm: () => {
       let done = false;
       const promise = (async () => {
@@ -171,7 +177,8 @@ function harness(): Harness {
     }
     if (url.includes("get_qrcode_status")) {
       h.statusUrls.push(url);
-      if (h.hangStatus) return hang(init?.signal);
+      if (h.holdStatus) await h.holdStatus;
+      else if (h.hangStatus) return hang(init?.signal);
       if (url.includes("qr-confirm")) {
         return Response.json({
           status: "confirmed",
@@ -302,6 +309,27 @@ test("a fresh waiting QR is not restarted by GET /login", async () => {
   expect(statusUrls.length).toBe(before);
 });
 
+test("GET /login does not abort an in-flight QR status long poll", async () => {
+  const box = harness();
+  box.hangStatus = true;
+  await box.binding.fetch(req("PUT", "/config", webhook("https://hook.example/a")));
+  expect((await box.binding.fetch(req("POST", "/login"))).status).toBe(200);
+  const slice = box.runAlarm();
+  await until(() => box.statusUrls.length > 0, 2_000, "hung status check");
+
+  // A real get_qrcode_status long poll lasts ~30-35s, so updated_at stays put.
+  const st = await box.storage.get<{ status: string; updated_at: number; qrcode?: string }>("login");
+  expect(st?.status).toBe("waiting");
+  await box.storage.put("login", { ...st, updated_at: Date.now() - 10_000 });
+
+  const before = box.statusUrls.length;
+  const view = (await (await box.binding.fetch(req("GET", "/login"))).json()) as { status: string };
+  expect(view.status).toBe("waiting");
+  await Bun.sleep(100);
+  expect(slice.settled()).toBe(false);
+  expect(box.statusUrls.length).toBe(before);
+});
+
 test("PUT /config aborts the in-flight slice and the next slice delivers to the new webhook", async () => {
   const { binding, storage, webhookUrls, runAlarm } = harness();
   await binding.fetch(req("PUT", "/config", webhook("https://hook.example/old")));
@@ -392,4 +420,74 @@ test("a confirmed scan still saves the session and releases the slice", async ()
   expect(session?.bot_token).toBe("bot-secret");
   expect(storage.alarm).not.toBeNull();
   expect(storage.alarm! - Date.now()).toBeLessThan(500);
+});
+
+test("an old QR status result does not overwrite a newer login QR", async () => {
+  const box = harness();
+  let release!: () => void;
+  box.holdStatus = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await box.binding.fetch(req("PUT", "/config", webhook("https://hook.example/a")));
+  expect((await box.binding.fetch(req("POST", "/login"))).status).toBe(200);
+  const slice = box.runAlarm();
+  await until(() => box.statusUrls.some((url) => url.includes("qr-1")), 2_000, "first qr poll");
+
+  // Replace K.login while the old check is still in flight, without aborting yet.
+  await box.storage.put("login", {
+    status: "waiting",
+    qrcode: "qr-2",
+    qrcode_url: "https://qr.example/2",
+    attempt: 1,
+    updated_at: Date.now(),
+  });
+  release();
+  await Bun.sleep(50);
+  const view = (await (await box.binding.fetch(req("GET", "/login"))).json()) as { status: string; qrcode?: string };
+  expect(view.status).toBe("waiting");
+  expect(view.qrcode).toBe("qr-2");
+  expect(slice.settled()).toBe(false);
+});
+
+test("an old QR status result does not resurrect a deleted login", async () => {
+  const box = harness();
+  let release!: () => void;
+  box.holdStatus = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await box.binding.fetch(req("PUT", "/config", webhook("https://hook.example/a")));
+  expect((await box.binding.fetch(req("POST", "/login"))).status).toBe(200);
+  const slice = box.runAlarm();
+  await until(() => box.statusUrls.length > 0, 2_000, "held status check");
+
+  await box.storage.delete("login");
+  release();
+  await Bun.sleep(50);
+  const view = (await (await box.binding.fetch(req("GET", "/login"))).json()) as { status: string };
+  expect(view.status).toBe("idle");
+  expect(slice.settled()).toBe(false);
+});
+
+test("a confirmed scan after logout does not restore the session or login", async () => {
+  const box = harness();
+  let release!: () => void;
+  box.holdStatus = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await box.binding.fetch(req("PUT", "/config", { delivery: "pull" }));
+  await box.storage.put("login", {
+    status: "waiting",
+    qrcode: "qr-confirm",
+    qrcode_url: "https://qr.example/confirm",
+    attempt: 1,
+    updated_at: Date.now(),
+  });
+  const slice = box.runAlarm();
+  await until(() => box.statusUrls.some((url) => url.includes("qr-confirm")), 2_000, "held confirm poll");
+
+  expect((await box.binding.fetch(req("DELETE", "/session"))).status).toBe(200);
+  release();
+  await settleSoon(slice.promise);
+  expect(await box.storage.get("session")).toBeUndefined();
+  expect(await box.storage.get("login")).toBeUndefined();
 });

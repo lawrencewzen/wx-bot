@@ -67,8 +67,6 @@ interface LoginState {
 
 /** How long one alarm runs before re-arming (alarm wall-clock limit is 15 min). */
 const ALARM_SLICE_MS = 14 * 60_000;
-/** Waiting QR whose poll timestamp has not moved: the alarm slice is not actually checking it. */
-const LOGIN_STALE_MS = 5_000;
 const RETENTION_MS = 7 * 86_400_000;
 const BINDING_RE = /^[a-z0-9_-]{1,32}$/;
 
@@ -113,6 +111,8 @@ export class WxBinding extends DurableObject<Env> {
   private readonly inbox: Inbox;
   private client?: IlinkClient;
   private pollAbort?: AbortController;
+  /** True while loginStep() is polling a QR. GET /login must not wake() during that. */
+  private loginRunning = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -233,9 +233,10 @@ export class WxBinding extends DurableObject<Env> {
       }
       if (path === "/session" && req.method === "DELETE") {
         // Log out: stop polling and forget credentials; the inbox is kept.
+        // Abort before deleting so an in-flight QR check is less likely to write login back.
+        this.pollAbort?.abort();
         await this.ctx.storage.delete([K.session, K.tokens, K.cursor, K.expired, K.login]);
         this.client = undefined;
-        this.pollAbort?.abort();
         return json(200, { ok: true });
       }
       if (path === "/config" && req.method === "GET") {
@@ -280,6 +281,8 @@ export class WxBinding extends DurableObject<Env> {
   private async startLogin() {
     const qr = await new LoginApi().getQrCode();
     const st: LoginState = { status: "waiting", qrcode: qr.qrcode, qrcode_url: qr.imageContent, attempt: 1, updated_at: Date.now() };
+    // Abort before replacing K.login so an in-flight check cannot write the previous QR back.
+    this.pollAbort?.abort();
     await this.ctx.storage.put(K.login, st);
     await this.wake();
     return { status: st.status, qrcode_url: st.qrcode_url, attempt: st.attempt };
@@ -287,45 +290,67 @@ export class WxBinding extends DurableObject<Env> {
 
   private async loginView(): Promise<LoginState | { status: "idle" }> {
     const st = await this.ctx.storage.get<LoginState>(K.login);
-    // Recovery when the slice missed startLogin's wake (or never armed): a poll
-    // that is actually running refreshes updated_at about once a second.
-    if (st?.status === "waiting" && Date.now() - st.updated_at >= LOGIN_STALE_MS) await this.wake();
+    // Recovery when the slice missed startLogin's wake (or never armed).
+    // get_qrcode_status is a ~30-35s long poll, so a running loginStep() must
+    // not be treated as stale just because updated_at has not moved yet.
+    if (st?.status === "waiting" && !this.loginRunning) await this.wake();
     return st ?? { status: "idle" };
+  }
+
+  /** True when storage still holds the waiting QR this loginStep() iteration started with. */
+  private async loginMatches(st: LoginState): Promise<boolean> {
+    const cur = await this.ctx.storage.get<LoginState>(K.login);
+    return cur?.status === "waiting" && !!st.qrcode && cur.qrcode === st.qrcode;
   }
 
   /** Poll the QR status until confirmed, expired (after refreshes), aborted, or deadline. */
   private async loginStep(deadline: number, signal: AbortSignal): Promise<void> {
-    const api = new LoginApi();
-    while (!signal.aborted && Date.now() <= deadline) {
-      const st = await this.ctx.storage.get<LoginState>(K.login);
-      if (signal.aborted) return;
-      if (!st || st.status !== "waiting" || !st.qrcode) return;
-      let next: LoginState;
-      try {
-        const r = await api.checkQrStatus(st.qrcode, st.host, signal);
-        if (r.state === "confirmed") {
-          await this.useSession(r.session);
-          next = { status: "confirmed", updated_at: Date.now() };
-        } else if (signal.aborted) {
-          return;
-        } else if (r.state === "expired") {
-          if ((st.attempt ?? 1) >= QR_MAX_EXPIRY) next = { status: "expired", updated_at: Date.now() };
-          else {
-            const qr = await api.getQrCode(signal);
-            if (signal.aborted) return;
-            next = { status: "waiting", qrcode: qr.qrcode, qrcode_url: qr.imageContent, attempt: (st.attempt ?? 1) + 1, updated_at: Date.now() };
-          }
-        } else {
-          next = { ...st, host: r.host, updated_at: Date.now() };
-        }
-      } catch (err) {
-        // Waking the slice aborts the in-flight status check. That is not a failed login.
+    this.loginRunning = true;
+    try {
+      const api = new LoginApi();
+      while (!signal.aborted && Date.now() <= deadline) {
+        const st = await this.ctx.storage.get<LoginState>(K.login);
         if (signal.aborted) return;
-        next = { status: "failed", error: (err as Error).message, updated_at: Date.now() };
+        if (!st || st.status !== "waiting" || !st.qrcode) return;
+        let next: LoginState;
+        try {
+          const r = await api.checkQrStatus(st.qrcode, st.host, signal);
+          if (r.state === "confirmed") {
+            // useSession() calls wake() and aborts this slice. A successful scan
+            // still has to be recorded as confirmed, so this path cannot require
+            // !signal.aborted. It does require that K.login is still this QR.
+            if (!(await this.loginMatches(st))) return;
+            await this.useSession(r.session);
+            if (await this.loginMatches(st)) {
+              await this.ctx.storage.put(K.login, { status: "confirmed", updated_at: Date.now() });
+            }
+            return;
+          }
+          if (signal.aborted) return;
+          if (r.state === "expired") {
+            if ((st.attempt ?? 1) >= QR_MAX_EXPIRY) next = { status: "expired", updated_at: Date.now() };
+            else {
+              const qr = await api.getQrCode(signal);
+              if (signal.aborted) return;
+              next = { status: "waiting", qrcode: qr.qrcode, qrcode_url: qr.imageContent, attempt: (st.attempt ?? 1) + 1, updated_at: Date.now() };
+            }
+          } else {
+            next = { ...st, host: r.host, updated_at: Date.now() };
+          }
+        } catch (err) {
+          // Waking the slice aborts the in-flight status check. That is not a failed login.
+          if (signal.aborted) return;
+          next = { status: "failed", error: (err as Error).message, updated_at: Date.now() };
+        }
+        // startLogin() / DELETE /session may have replaced or removed K.login
+        // while this check was in flight. Do not write the old result back.
+        if (signal.aborted || !(await this.loginMatches(st))) return;
+        await this.ctx.storage.put(K.login, next);
+        if (next.status !== "waiting") return;
+        await sleep(1000, signal);
       }
-      await this.ctx.storage.put(K.login, next);
-      if (next.status !== "waiting") return;
-      await sleep(1000, signal);
+    } finally {
+      this.loginRunning = false;
     }
   }
 
